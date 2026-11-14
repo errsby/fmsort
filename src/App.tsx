@@ -82,6 +82,9 @@ import {
   X,
   GripHorizontal,
   RotateCcw,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelLeft,
 } from 'lucide-react';
 
 const COLUMNS: ColumnDef[] = [
@@ -240,11 +243,30 @@ export const App: React.FC = () => {
   const workspacePickerRef = useRef<HTMLDivElement>(null);
   const workspaceAddContainerRef = useRef<HTMLDivElement>(null);
   const workspacesDockRef = useRef<HTMLDivElement>(null);
-  const [pickerPosition, setPickerPosition] = useState<{ x: number; y: number; openBelow: boolean }>({
+  const [pickerPosition, setPickerPosition] = useState<{ x: number; y: number; openBelow: boolean; alignLeft: boolean }>({
     x: 0,
     y: 0,
     openBelow: false,
+    alignLeft: false,
   });
+
+  // Real Sidebar Docking Mode ('floating' | 'left' | 'right')
+  const [libDockSide, setLibDockSide] = useState<'floating' | 'left' | 'right'>(() => {
+    try {
+      const saved = localStorage.getItem('fmsort_lib_dock_side');
+      if (saved === 'left' || saved === 'right' || saved === 'floating') return saved;
+    } catch {}
+    return 'floating';
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('fmsort_lib_dock_side', libDockSide);
+    } catch {}
+  }, [libDockSide]);
+
+  // Visual edge snap indicator when dragging library drawer
+  const [snapGhostSide, setSnapGhostSide] = useState<'left' | 'right' | null>(null);
 
   // Detached-but-connected Library Window & Workspace Drawer (Independently Movable & Resizable)
   const initialNavMenuStateRef = useRef<NavMenuSavedState>(getInitialNavMenuState());
@@ -573,66 +595,21 @@ export const App: React.FC = () => {
     }
   }, [wsDrawerPosition, selectedTrackIds.size, selectedNodeIds.size]);
 
-  // Accurate Screen-Boundary Positioning & Non-Overlapping Alignment for Workspace Selection Popup
+  // Keep workspace selection popup attached cleanly to workspace drawer wherever it is moved
   useLayoutEffect(() => {
     if (!workspacePickerOpen || !workspaceAddContainerRef.current) return;
 
     const btnRect = workspaceAddContainerRef.current.getBoundingClientRect();
-    const winW = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const winH = typeof window !== 'undefined' ? window.innerHeight : 800;
-    const popupW = 340;
-    const pad = 10;
-
-    // Horizontal placement: align right edge of popup with right edge of + button
-    let x = btnRect.right - popupW;
-    if (x < pad) {
-      x = Math.max(pad, btnRect.left);
-    }
-    if (x + popupW > winW - pad) {
-      x = winW - popupW - pad;
-    }
-
-    // Vertical placement: determine whether to open above or below the dock
-    const hasSelection = selectedTrackIds.size > 0 || selectedNodeIds.size > 0;
-    const selectionBarAbove = hasSelection && !controlDrawerOpenBelow;
-    const selectionBarBelow = hasSelection && controlDrawerOpenBelow;
-    const selectionOffset = 44;
-
-    const spaceAbove = btnRect.top - (selectionBarAbove ? selectionOffset : 0) - pad;
-    const spaceBelow = winH - btnRect.bottom - (selectionBarBelow ? selectionOffset : 0) - pad;
-
-    // Open above by default if dock is in lower portion of window, unless space above is cramped (< 300px)
-    const openBelow = spaceAbove < 300 && spaceBelow > spaceAbove;
-    let y = 0;
-
-    if (openBelow) {
-      y = btnRect.bottom + 8 + (selectionBarBelow ? selectionOffset : 0);
-    } else {
-      y = btnRect.top - 8 - (selectionBarAbove ? selectionOffset : 0);
-    }
-
-    // Collision avoidance with Library Drawer if it's currently open
-    if (treeDropdownOpen && dropdownContainerRef.current) {
-      const libRect = dropdownContainerRef.current.getBoundingClientRect();
-      const popupTop = openBelow ? y : y - Math.min(460, spaceAbove);
-      const popupBottom = openBelow ? y + Math.min(460, spaceBelow) : y;
-
-      const verticalOverlap = !(popupBottom < libRect.top || popupTop > libRect.bottom);
-      const horizontalOverlap = !(x + popupW < libRect.left || x > libRect.right);
-
-      if (verticalOverlap && horizontalOverlap) {
-        if (libRect.right + 8 + popupW <= winW - pad) {
-          x = libRect.right + 8;
-        } else if (libRect.left - 8 - popupW >= pad) {
-          x = libRect.left - 8 - popupW;
-        }
-      }
-    }
+    // Open below only if drawer is near top of screen (< 360px from top)
+    const openBelow = btnRect.top < 360;
+    // Align left if the + button is closer than 350px to left edge
+    const alignLeft = btnRect.right < 350;
 
     setPickerPosition({
-      x: Math.round(x),
-      y: Math.round(y),
+      x: 0,
+      y: 0,
       openBelow,
+      alignLeft,
     });
   }, [
     workspacePickerOpen,
@@ -640,10 +617,6 @@ export const App: React.FC = () => {
     controlDrawerOpenBelow,
     selectedTrackIds.size,
     selectedNodeIds.size,
-    treeDropdownOpen,
-    menuPosition,
-    menuWidth,
-    menuHeight,
   ]);
 
   const [menuSearch, setMenuSearch] = useState('');
@@ -1220,8 +1193,55 @@ export const App: React.FC = () => {
     clearDragState();
   };
 
-  // Navigational Submenu Drag & Move with Screen Clamping & Workspace Drawer Collision Avoidance
-  // Library Window Drag & Move with Screen Clamping
+  // 5-click counter to snap library drawer back to default location
+  const libClickCountRef = useRef({ count: 0, timer: 0 });
+  const handleLibHeaderClick = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (target.closest('button') || target.closest('input')) return;
+
+    const now = Date.now();
+    if (now - libClickCountRef.current.timer > 2000) {
+      libClickCountRef.current.count = 0;
+    }
+    libClickCountRef.current.timer = now;
+    libClickCountRef.current.count += 1;
+
+    if (e.detail === 5 || libClickCountRef.current.count >= 5) {
+      libClickCountRef.current.count = 0;
+      setMenuPosition(null);
+      setLibDockSide('floating');
+    }
+  };
+
+  // 5-click counter to snap workspace drawer back to default location
+  const wsClickCountRef = useRef({ count: 0, timer: 0 });
+  const handleWsDockClick = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (
+      target.closest('button') ||
+      target.closest('input') ||
+      target.closest('.selection-popup-bar') ||
+      target.closest('.workspace-picker-popover')
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now - wsClickCountRef.current.timer > 2000) {
+      wsClickCountRef.current.count = 0;
+    }
+    wsClickCountRef.current.timer = now;
+    wsClickCountRef.current.count += 1;
+
+    if (e.detail === 5 || wsClickCountRef.current.count >= 5) {
+      wsClickCountRef.current.count = 0;
+      setWsDrawerPosition(null);
+      setControlDrawerOpenBelow(false);
+      setControlDrawerAlignRight(false);
+    }
+  };
+
+  // Navigational Submenu Drag & Move with Screen Clamping, Edge Snapping to Left/Right Real Sidebar
   const handleLibDragStart = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
@@ -1250,13 +1270,132 @@ export const App: React.FC = () => {
         rect.height
       );
       setMenuPosition(clamped);
+
+      // Edge snapping detection (left or right dock)
+      if (moveEv.clientX <= 56) {
+        setSnapGhostSide('left');
+      } else if (moveEv.clientX >= window.innerWidth - 56) {
+        setSnapGhostSide('right');
+      } else {
+        setSnapGhostSide(null);
+      }
+    };
+
+    const handleMouseUp = (upEv: MouseEvent) => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+
+      if (upEv.clientX <= 56) {
+        setLibDockSide('left');
+        setMenuPosition(null);
+        setSnapGhostSide(null);
+      } else if (upEv.clientX >= window.innerWidth - 56) {
+        setLibDockSide('right');
+        setMenuPosition(null);
+        setSnapGhostSide(null);
+      } else {
+        setSnapGhostSide(null);
+      }
+
+      setTimeout(() => {
+        isDraggingMenuRef.current = false;
+        setIsInteracting(false);
+      }, 60);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  // Undock a docked sidebar by dragging its header away from the edge
+  const handleDockedHeaderDragStart = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('input') || target.closest('button')) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let hasUndocked = false;
+
+    const handleMouseMove = (moveEv: MouseEvent) => {
+      const dx = Math.abs(moveEv.clientX - startX);
+      const dy = Math.abs(moveEv.clientY - startY);
+      if (!hasUndocked && (dx > 16 || dy > 16)) {
+        hasUndocked = true;
+        setLibDockSide('floating');
+        isDraggingMenuRef.current = true;
+        setIsInteracting(true);
+      }
+
+      if (hasUndocked) {
+        const clamped = clampMenuCoordinates(
+          moveEv.clientX - 140,
+          moveEv.clientY - 20,
+          menuWidth,
+          menuHeight
+        );
+        setMenuPosition(clamped);
+
+        if (moveEv.clientX <= 56) {
+          setSnapGhostSide('left');
+        } else if (moveEv.clientX >= window.innerWidth - 56) {
+          setSnapGhostSide('right');
+        } else {
+          setSnapGhostSide(null);
+        }
+      }
+    };
+
+    const handleMouseUp = (upEv: MouseEvent) => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+
+      if (hasUndocked) {
+        if (upEv.clientX <= 56) {
+          setLibDockSide('left');
+          setMenuPosition(null);
+        } else if (upEv.clientX >= window.innerWidth - 56) {
+          setLibDockSide('right');
+          setMenuPosition(null);
+        }
+        setSnapGhostSide(null);
+        setTimeout(() => {
+          isDraggingMenuRef.current = false;
+          setIsInteracting(false);
+        }, 60);
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  // Resize docked sidebar width
+  const handleSidebarResizeStart = (e: React.MouseEvent, side: 'left' | 'right') => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startW = menuWidth;
+    isResizingDrawerRef.current = true;
+    setIsInteracting(true);
+
+    const handleMouseMove = (moveEv: MouseEvent) => {
+      moveEv.preventDefault();
+      const deltaX = side === 'left' ? (moveEv.clientX - startX) : (startX - moveEv.clientX);
+      const newW = Math.max(240, Math.min(500, startW + deltaX));
+      setMenuWidth(Math.round(newW));
     };
 
     const handleMouseUp = () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
       setTimeout(() => {
-        isDraggingMenuRef.current = false;
+        isResizingDrawerRef.current = false;
         setIsInteracting(false);
       }, 60);
     };
@@ -3416,6 +3555,7 @@ export const App: React.FC = () => {
             {hasChildren || isPinned ? '›' : ''}
           </span>
           <CoverArt
+            id={n.id}
             src={n.cover_url || null}
             alt={n.name}
             size={18}
@@ -3534,6 +3674,7 @@ export const App: React.FC = () => {
             {hasChildren || isPinned ? '›' : ''}
           </span>
           <CoverArt
+            id={n.id}
             src={n.cover_url || null}
             alt={n.name}
             size={18}
@@ -3617,6 +3758,7 @@ export const App: React.FC = () => {
                   <div className="tree-node-cell" style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
                     <span className="ar empty" style={{ width: 14 }} />
                     <CoverArt
+                      id={t.id}
                       src={t.cover_url || n.cover_url}
                       alt={t.t}
                       size={24}
@@ -3778,6 +3920,7 @@ export const App: React.FC = () => {
 
                       {/* CoverArt (Folders always use text-generated thumbnails; albums and other items always keep small thumbnails in table even in completion mode) */}
                       <CoverArt
+                        id={child.id}
                         src={child.type === 'Folder' ? null : (child.cover_url || child.tracks?.[0]?.cover_url || null)}
                         alt={child.name}
                         size={24}
@@ -3907,9 +4050,133 @@ export const App: React.FC = () => {
     return nodesOut;
   };
 
+  // Reusable Studio Dark Glass Library Drawer & Real Sidebar Panel
+  const renderLibraryDrawerPanel = (isDockedSidebar: boolean) => (
+    <div className={`drawer-library-expanded-panel ${isDockedSidebar ? 'is-docked' : ''}`}>
+      {/* Draggable Header with CMD+K Shortcut & Dock Toggle */}
+      <div
+        className="drawer-menu-header-row"
+        onMouseDown={isDockedSidebar ? handleDockedHeaderDragStart : handleLibDragStart}
+        onClick={handleLibHeaderClick}
+        title={
+          isDockedSidebar
+            ? "Drag header to undock into floating window · Click 5 times to snap back"
+            : "Drag header to move · Drag to left/right edge to dock as real sidebar · Click 5 times to snap back"
+        }
+      >
+        <button
+          type="button"
+          className="drawer-cmdk-trigger-btn"
+          tabIndex={0}
+          onClick={() => {
+            if (!isMenuPinnedRef.current && !isDockedSidebar) {
+              setTreeDropdownOpen(false);
+            }
+            setCommandPaletteOpen(true);
+          }}
+          onMouseDown={e => e.stopPropagation()}
+          title="Open Command Palette (⌘K)"
+          onKeyDown={e => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              const visible = flattenVisibleTree(displayedNavNodes, openNodes);
+              if (visible.length > 0) setFocusedLibNodeId(visible[0].id);
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              const dockBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-dock-toggle-btn');
+              dockBtn?.focus();
+            }
+          }}
+        >
+          <Search size={12} className="drawer-cmdk-icon" />
+          <span className="drawer-cmdk-label">Search library &amp; commands...</span>
+          <kbd className="drawer-cmdk-kbd">⌘K</kbd>
+        </button>
+
+        {/* Dock / Undock quick action button */}
+        <button
+          type="button"
+          className="drawer-dock-toggle-btn"
+          tabIndex={0}
+          onClick={() => {
+            if (libDockSide === 'floating') {
+              setLibDockSide('left');
+              setMenuPosition(null);
+            } else {
+              setLibDockSide('floating');
+              setMenuPosition(null);
+            }
+          }}
+          onMouseDown={e => e.stopPropagation()}
+          title={libDockSide === 'floating' ? "Dock as left sidebar" : "Undock to floating drawer"}
+          aria-label={libDockSide === 'floating' ? "Dock sidebar" : "Undock sidebar"}
+        >
+          {libDockSide === 'floating' ? <PanelLeftClose size={12} /> : <PanelLeftOpen size={12} />}
+        </button>
+
+        {/* Compact Simple Pin Button */}
+        <button
+          type="button"
+          className={`drawer-pin-compact-btn ${isMenuPinned ? 'is-pinned' : ''}`}
+          tabIndex={0}
+          onClick={() => setIsMenuPinned(!isMenuPinned)}
+          onMouseDown={e => e.stopPropagation()}
+          title={isMenuPinned ? 'Unpin window (click outside will close)' : 'Pin window (stay open)'}
+          aria-label={isMenuPinned ? 'Unpin window' : 'Pin window'}
+          onKeyDown={e => {
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              const visible = flattenVisibleTree(displayedNavNodes, openNodes);
+              if (visible.length > 0) setFocusedLibNodeId(visible[0].id);
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const dockBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-dock-toggle-btn');
+              dockBtn?.focus();
+            }
+          }}
+        >
+          <Pin size={12} style={isMenuPinned ? { color: '#f59e0b', fill: '#f59e0b' } : undefined} />
+        </button>
+      </div>
+
+      {/* Directory Tree List with Custom Scrollbar */}
+      <div className="drawer-tree-list custom-fmsort-scrollbar">
+        {loading ? (
+          <div style={{ color: 'var(--mu)', padding: '16px 12px', fontSize: 12 }}>Loading library...</div>
+        ) : tree.length === 0 ? (
+          <div className="empty-sidebar-box" style={{ padding: 14 }}>
+            <CoverArt size={28} type="folder" seed="Library" rounded={6} style={{ marginBottom: 6 }} />
+            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 3, color: '#f4f4f5' }}>Blank Library</div>
+            <p style={{ fontSize: 11, color: 'var(--mu)', margin: '0 0 10px', lineHeight: 1.4 }}>
+              No crates in your library yet.
+            </p>
+          </div>
+        ) : (
+          displayedNavNodes.map(n => renderTreeNode(n, 0))
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <>
       <div className="app-shell">
+        {/* Real Docked Library Sidebar (Left Dock) */}
+        {treeDropdownOpen && libDockSide === 'left' && (
+          <aside
+            className="docked-library-sidebar dock-left studio-glass-panel"
+            ref={dropdownContainerRef}
+            style={{ width: `${menuWidth}px` }}
+          >
+            {renderLibraryDrawerPanel(true)}
+            <div
+              className="sidebar-dock-resize-handle handle-right"
+              onMouseDown={e => handleSidebarResizeStart(e, 'left')}
+              title="Drag horizontally to resize sidebar"
+            />
+          </aside>
+        )}
+
         {/* Main Viewport: Scrollable Content + Docked Integrated Footer */}
         <div className="main-viewport">
           <main
@@ -4133,6 +4400,7 @@ export const App: React.FC = () => {
                   <div className="active-hero-content">
                     <div className="hero-main-left">
                       <CoverArt
+                        id={activeNode.id}
                         src={activeNode.type === 'Folder' ? null : (activeNode.cover_url || activeNode.tracks?.[0]?.cover_url || (activeNode.type === 'Artist' ? artistProfile?.picture : null) || heroBackdrop)}
                         alt={activeNode.name}
                         size={92}
@@ -4526,6 +4794,22 @@ export const App: React.FC = () => {
         )}
           </main>
         </div>
+
+        {/* Real Docked Library Sidebar (Right Dock) */}
+        {treeDropdownOpen && libDockSide === 'right' && (
+          <aside
+            className="docked-library-sidebar dock-right studio-glass-panel"
+            ref={dropdownContainerRef}
+            style={{ width: `${menuWidth}px` }}
+          >
+            {renderLibraryDrawerPanel(true)}
+            <div
+              className="sidebar-dock-resize-handle handle-left"
+              onMouseDown={e => handleSidebarResizeStart(e, 'right')}
+              title="Drag horizontally to resize sidebar"
+            />
+          </aside>
+        )}
       </div>
 
       {/* Metadata Edit Drawer */}
@@ -4731,8 +5015,8 @@ export const App: React.FC = () => {
         onPasteItems={pasteClipboard}
       />
 
-      {/* 1. Detached-but-Connected Floating Library Window (Independently Movable) */}
-      {treeDropdownOpen && (
+      {/* 1. Detached-but-Connected Floating Library Window (When libDockSide === 'floating') */}
+      {treeDropdownOpen && libDockSide === 'floating' && (
         <div
           ref={dropdownContainerRef}
           className={`detached-library-window ${isInteracting ? 'is-interacting' : ''} ${isMenuPinned ? 'is-pinned' : ''}`}
@@ -4792,87 +5076,9 @@ export const App: React.FC = () => {
                 })()),
           }}
         >
-          <div className="drawer-library-expanded-panel">
-            {/* Draggable Header with CMD+K Shortcut & 3-Dot Options Menu */}
-            <div
-              className="drawer-menu-header-row"
-              onMouseDown={handleLibDragStart}
-              onDoubleClick={() => setMenuPosition(null)}
-              title="Drag header to move library window · Double-click to snap back"
-            >
-              <button
-                type="button"
-                className="drawer-cmdk-trigger-btn"
-                tabIndex={0}
-                onClick={() => {
-                  if (!isMenuPinnedRef.current) {
-                    setTreeDropdownOpen(false);
-                  }
-                  setCommandPaletteOpen(true);
-                }}
-                onMouseDown={e => e.stopPropagation()}
-                title="Open Command Palette (⌘K)"
-                onKeyDown={e => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    const visible = flattenVisibleTree(displayedNavNodes, openNodes);
-                    if (visible.length > 0) setFocusedLibNodeId(visible[0].id);
-                  } else if (e.key === 'ArrowRight') {
-                    e.preventDefault();
-                    const pinBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-pin-compact-btn');
-                    pinBtn?.focus();
-                  }
-                }}
-              >
-                <Search size={12} className="drawer-cmdk-icon" />
-                <span className="drawer-cmdk-label">Search library &amp; commands...</span>
-                <kbd className="drawer-cmdk-kbd">⌘K</kbd>
-              </button>
+          {renderLibraryDrawerPanel(false)}
 
-              {/* Compact Simple Pin Button */}
-              <button
-                type="button"
-                className={`drawer-pin-compact-btn ${isMenuPinned ? 'is-pinned' : ''}`}
-                tabIndex={0}
-                onClick={() => setIsMenuPinned(!isMenuPinned)}
-                onMouseDown={e => e.stopPropagation()}
-                title={isMenuPinned ? 'Unpin window (click outside will close)' : 'Pin window (stay open)'}
-                aria-label={isMenuPinned ? 'Unpin window' : 'Pin window'}
-                onKeyDown={e => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    const visible = flattenVisibleTree(displayedNavNodes, openNodes);
-                    if (visible.length > 0) setFocusedLibNodeId(visible[0].id);
-                  } else if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    const cmdkBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-cmdk-trigger-btn');
-                    cmdkBtn?.focus();
-                  }
-                }}
-              >
-                <Pin size={12} style={isMenuPinned ? { color: '#f59e0b', fill: '#f59e0b' } : undefined} />
-              </button>
-            </div>
-
-            {/* Directory Tree List with Custom Scrollbar */}
-            <div className="drawer-tree-list custom-fmsort-scrollbar">
-              {loading ? (
-                <div style={{ color: 'var(--mu)', padding: '16px 12px', fontSize: 12 }}>Loading library...</div>
-              ) : tree.length === 0 ? (
-                <div className="empty-sidebar-box" style={{ padding: 14 }}>
-                  <CoverArt size={28} type="folder" seed="Library" rounded={6} style={{ marginBottom: 6 }} />
-                  <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 3, color: '#f4f4f5' }}>Blank Library</div>
-                  <p style={{ fontSize: 11, color: 'var(--mu)', margin: '0 0 10px', lineHeight: 1.4 }}>
-                    No crates in your library yet.
-                  </p>
-                </div>
-              ) : (
-                displayedNavNodes.map(n => renderTreeNode(n, 0))
-              )}
-            </div>
-          </div>
-
-          {/* Corner Vertical Resize Handles (Active from any corner) */}
+          {/* Corner Vertical Resize Handles */}
           <div
             className="drawer-corner-resize drawer-corner-tl"
             onMouseDown={e => handleLibResizeStart(e, 'top-left')}
@@ -4896,6 +5102,10 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Snap Ghost Indicators */}
+      {snapGhostSide === 'left' && <div className="lib-dock-snap-indicator snap-left" />}
+      {snapGhostSide === 'right' && <div className="lib-dock-snap-indicator snap-right" />}
+
       {/* 2. Independent Movable Workspace Drawer Dock */}
       <div
         className={`floating-workspaces-container bottom-left ${wsDrawerPosition ? 'is-moved' : ''}`}
@@ -4911,6 +5121,10 @@ export const App: React.FC = () => {
                 bottom: 'auto',
                 right: 'auto',
                 zIndex: 1050,
+              }
+            : libDockSide === 'left' && treeDropdownOpen
+            ? {
+                left: `${menuWidth + 16}px`,
               }
             : {}),
         }}
@@ -4932,17 +5146,11 @@ export const App: React.FC = () => {
             }
             handleWsDragStart(e);
           }}
-          onDoubleClick={e => {
-            const target = e.target as HTMLElement;
-            if (target.closest('.selection-popup-bar')) return;
-            setWsDrawerPosition(null);
-            setControlDrawerOpenBelow(false);
-            setControlDrawerAlignRight(false);
-          }}
+          onClick={handleWsDockClick}
           onDragOver={handleWorkspaceTrayDragOver}
           onDragLeave={handleWorkspaceTrayDragLeave}
           onDrop={handleWorkspaceTrayDrop}
-          title="Drag to move workspace dock · Double-click to snap back"
+          title="Drag to move workspace dock · Click 5 times to snap back"
         >
           {/* Attached & Connected Control Drawer (Selection Actions) */}
           {(selectedTrackIds.size > 0 || selectedNodeIds.size > 0) && (
@@ -5215,6 +5423,7 @@ export const App: React.FC = () => {
                 >
                   <div className="workspace-chip-icon">
                     <CoverArt
+                      id={wsNode?.id}
                       src={wsNode?.cover_url || null}
                       alt={wsNode?.name || ''}
                       size={14}
@@ -5267,16 +5476,17 @@ export const App: React.FC = () => {
                 role="dialog"
                 aria-label="Library & Workspace Selection"
                 style={{
-                  position: 'fixed',
-                  left: `${pickerPosition.x}px`,
+                  position: 'absolute',
                   ...(pickerPosition.openBelow
-                    ? { top: `${pickerPosition.y}px`, bottom: 'auto' }
-                    : { bottom: `calc(100vh - ${pickerPosition.y}px)`, top: 'auto' }),
+                    ? { top: 'calc(100% + 8px)', bottom: 'auto' }
+                    : { bottom: 'calc(100% + 8px)', top: 'auto' }),
+                  ...(pickerPosition.alignLeft
+                    ? { left: 0, right: 'auto' }
+                    : { right: 0, left: 'auto' }),
                   width: '340px',
-                  maxHeight: pickerPosition.openBelow
-                    ? `calc(100vh - ${pickerPosition.y + 16}px)`
-                    : `calc(${pickerPosition.y - 16}px)`,
+                  maxHeight: 'min(440px, calc(100vh - 120px))',
                   zIndex: 1200,
+                  pointerEvents: 'auto',
                 }}
               >
                 {/* Search Filter Bar (Matches Library Drawer CMD+K Box) */}

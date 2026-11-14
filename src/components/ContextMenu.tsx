@@ -420,6 +420,7 @@ export const ContextMenu: React.FC<Props> = ({
         <>
           <div className="ctx-header">
             <CoverArt
+              id={track.id}
               src={track.cover_url}
               alt={track.t}
               size={32}
@@ -821,6 +822,7 @@ export const ContextMenu: React.FC<Props> = ({
           {/* Header Preview */}
           <div className="ctx-header">
             <CoverArt
+              id={node.id}
               src={isFolder ? null : (node.cover_url || node.tracks?.[0]?.cover_url)}
               alt={node.name}
               size={32}

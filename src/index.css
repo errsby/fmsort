@@ -1705,13 +1705,14 @@ aside#side {
 }
 
 .n.on {
-  background: var(--sl);
+  background: rgba(255, 255, 255, 0.05);
+  color: #f4f4f5;
 }
 
 .n.is-selected {
-  background: var(--sl) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
   color: #ffffff !important;
-  border-left: 2px solid rgba(255, 255, 255, 0.35);
+  border-left: none !important;
 }
 
 .n:focus-visible,
@@ -2218,7 +2219,6 @@ tr.h .m {
 }
 
 .n:hover .node-more-btn,
-.n.on .node-more-btn,
 .node-more-btn:focus {
   opacity: 1;
 }
@@ -5321,6 +5321,7 @@ tr.h.is-selected td {
   gap: 2px;
   margin-left: auto;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
@@ -5328,6 +5329,7 @@ tr.h.is-selected td {
 .n:focus-within .tree-node-actions,
 .n.is-keyboard-focused .tree-node-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .tree-pin-btn,
@@ -5345,6 +5347,19 @@ tr.h.is-selected td {
   cursor: pointer;
   padding: 0;
   transition: background 0.12s ease, color 0.12s ease, outline 0.12s ease;
+}
+
+/* Ensure pin button on items is only shown on hover or focus */
+.tree-pin-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.n:hover .tree-pin-btn,
+.n:focus-within .tree-pin-btn,
+.n.is-keyboard-focused .tree-pin-btn {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .tree-pin-btn:hover,
@@ -5365,7 +5380,6 @@ tr.h.is-selected td {
 
 .tree-pin-btn.pinned {
   color: #f59e0b;
-  opacity: 1;
 }
 
 /* Table rows keyboard navigation & action buttons */
@@ -5556,7 +5570,7 @@ tr.h.is-selected td {
 
 /* Unified Library & Workspace Selection Popup (Studio Glass Theme) */
 .workspace-picker-popover {
-  position: fixed;
+  position: absolute;
   z-index: 1200;
   width: 340px;
   background: rgba(14, 14, 18, 0.96);
@@ -5748,7 +5762,8 @@ tr.h.is-selected td {
   -webkit-backdrop-filter: blur(20px);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 9px;
-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  /* Zero external drop-shadow to eliminate any shadow cast on the library drawer */
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   transition: width 0.22s cubic-bezier(0.16, 1, 0.3, 1), height 0.22s cubic-bezier(0.16, 1, 0.3, 1), border-radius 0.2s ease, box-shadow 0.2s ease;
   position: relative;
   overflow: visible;
@@ -5763,7 +5778,8 @@ tr.h.is-selected td {
   -webkit-backdrop-filter: blur(20px);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 9px;
-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  /* Crisp 1px border highlight with zero external drop shadow across adjacent drawers */
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: inline-flex;
   align-items: center;
   padding: 4px 6px;
@@ -5821,7 +5837,8 @@ tr.h.is-selected td {
   -webkit-backdrop-filter: blur(20px);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 12px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(255, 255, 255, 0.1);
+  /* Zero external drop-shadow to eliminate any shadow cast on the workspace drawer */
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -5836,7 +5853,111 @@ tr.h.is-selected td {
 }
 
 .detached-library-window.is-pinned {
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.92), 0 0 0 1px rgba(245, 158, 11, 0.35);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Docked Real Library Sidebar (Left / Right) */
+.docked-library-sidebar {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: rgba(14, 14, 18, 0.98);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  position: relative;
+  flex-shrink: 0;
+  z-index: 50;
+  overflow: hidden;
+  user-select: none;
+  transition: width 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.docked-library-sidebar.dock-left {
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: none;
+}
+
+.docked-library-sidebar.dock-right {
+  border-left: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: none;
+}
+
+.docked-library-sidebar .drawer-library-expanded-panel {
+  flex: 1;
+  height: 100%;
+}
+
+/* Sidebar Dock Edge Resize Handle */
+.sidebar-dock-resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 60;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebar-dock-resize-handle:hover,
+.sidebar-dock-resize-handle.is-resizing {
+  background: rgba(56, 189, 248, 0.4);
+}
+
+.sidebar-dock-resize-handle.handle-right {
+  right: 0;
+}
+
+.sidebar-dock-resize-handle.handle-left {
+  left: 0;
+}
+
+/* Screen edge snap drop indicator while dragging library drawer */
+.lib-dock-snap-indicator {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  width: 280px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 2px dashed rgba(56, 189, 248, 0.5);
+  pointer-events: none;
+  z-index: 2000;
+  animation: fadeIn 0.12s ease;
+}
+
+.lib-dock-snap-indicator.snap-left {
+  left: 0;
+  border-left: none;
+  border-radius: 0 12px 12px 0;
+}
+
+.lib-dock-snap-indicator.snap-right {
+  right: 0;
+  border-right: none;
+  border-radius: 12px 0 0 12px;
+}
+
+/* Dock/Undock toggle button in library drawer header */
+.drawer-dock-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #71717a;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.drawer-dock-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #fafafa;
 }
 
 /* Corner Vertical Resize Handles (Active on any corner) */

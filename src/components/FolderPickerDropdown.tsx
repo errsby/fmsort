@@ -101,6 +101,7 @@ export const FolderPickerDropdown: React.FC<Props> = ({
           {selectedNode ? (
             <>
               <CoverArt
+                id={selectedNode.id}
                 src={selectedNode.cover_url || null}
                 alt={selectedNode.name}
                 size={18}
@@ -242,6 +243,7 @@ export const FolderPickerDropdown: React.FC<Props> = ({
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
                       <CoverArt
+                        id={c.id}
                         src={c.cover_url || null}
                         alt={c.name}
                         size={16}

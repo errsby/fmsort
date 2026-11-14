@@ -3,7 +3,7 @@ import { Disc, User, Music, ListMusic } from 'lucide-react';
 import Avatar from 'boring-avatars';
 
 export type FunkyVariant = 'bauhaus' | 'ring' | 'sunset' | 'pixel' | 'marble' | 'beam';
-export const FUNKY_VARIANTS: readonly FunkyVariant[] = ['bauhaus', 'ring', 'sunset', 'pixel', 'marble'];
+export const FUNKY_VARIANTS: readonly FunkyVariant[] = ['bauhaus', 'ring', 'sunset', 'pixel', 'marble', 'beam'];
 
 export const FUNKY_PALETTES: string[][] = [
   // 1. Synthwave Neon / Cyberpunk
@@ -30,27 +30,113 @@ export const FUNKY_PALETTES: string[][] = [
   ['#0f051d', '#ff1493', '#00e5ff', '#fff01f', '#bf00ff'],
   // 12. French Touch / Filter Disco
   ['#190b28', '#ff3366', '#ff9933', '#33ccff', '#cc33ff'],
+  // 13. Deep Ambient / Aurora Borealis
+  ['#020b14', '#00c6ff', '#0072ff', '#38ef7d', '#11998e'],
+  // 14. Berlin Underground / Raw Industrial
+  ['#111113', '#ff3e3e', '#888888', '#ffffff', '#222222'],
+  // 15. Warm Analog / 70s Crate Gold
+  ['#241208', '#e29578', '#ffddd2', '#83c5be', '#006d77'],
+  // 16. Psychedelic Trance / Ultraviolet
+  ['#18002e', '#ff00a0', '#7b00ff', '#00fff0', '#ffea00'],
+  // 17. Minimalist Nordic / Arctic Ice
+  ['#0b1320', '#e0f2fe', '#7dd3fc', '#0284c7', '#0369a1'],
+  // 18. Sunset Strip / California Warmth
+  ['#1c0a00', '#f97316', '#fbbf24', '#f43f5e', '#a855f7'],
+  // 19. UK Garage / Speed Bass
+  ['#0a0f1d', '#3b82f6', '#10b981', '#f59e0b', '#ec4899'],
+  // 20. Darkwave Goth / Crimson Velvet
+  ['#0d0007', '#9f1239', '#e11d48', '#fb7185', '#fda4af'],
+  // 21. Emerald Jungle / Modular Moss
+  ['#03140a', '#10b981', '#34d399', '#6ee7b7', '#a7f3d0'],
+  // 22. Electric Indigo / Deep Space
+  ['#05081c', '#6366f1', '#818cf8', '#c7d2fe', '#e0e7ff'],
+  // 23. Golden Hour / Soulful Amber
+  ['#191000', '#d97706', '#f59e0b', '#fcd34d', '#fef3c7'],
+  // 24. Cyber Matrix / CRT Phosphor
+  ['#001100', '#00ff66', '#00cc44', '#88ff88', '#003300'],
+  // 25. High-Tech Obsidian / Monolith
+  ['#0a0a0a', '#fafafa', '#a1a1aa', '#52525b', '#27272a'],
+  // 26. Coral Reef / Deep Ocean
+  ['#041e2b', '#06b6d4', '#22d3ee', '#fb7185', '#f43f5e'],
+  // 27. Lavender Haze / Dream Pop
+  ['#13091e', '#a855f7', '#c084fc', '#e9d5ff', '#f3e8ff'],
+  // 28. Copper & Rust / Industrial Bronze
+  ['#1a0c02', '#c2410c', '#ea580c', '#fb923c', '#fed7aa'],
+  // 29. Pastel Arcade / 90s Chillout
+  ['#111827', '#f472b6', '#38bdf8', '#4ade80', '#facc15'],
+  // 30. Supernova Flare / Radiant Orange
+  ['#1c0404', '#ef4444', '#f97316', '#eab308', '#ffffff'],
+  // 31. Midnight Jazz / Blue Note
+  ['#030712', '#1d4ed8', '#2563eb', '#60a5fa', '#93c5fd'],
+  // 32. Cherry Blossom / Neo Tokyo
+  ['#16000a', '#db2777', '#f472b6', '#fbcfe8', '#ffffff'],
+  // 33. Forest Rain / Lo-Fi Chill
+  ['#06170d', '#15803d', '#22c55e', '#86efac', '#dcfce7'],
+  // 34. Hot Fuchsia / Eurodance
+  ['#1a0014', '#c026d3', '#e879f9', '#f0abfc', '#fae8ff'],
+  // 35. Deep Cobalt / Minimalist Techno
+  ['#020617', '#1e40af', '#3b82f6', '#93c5fd', '#bfdbfe'],
+  // 36. Molten Lava / Magma Core
+  ['#140200', '#b91c1c', '#dc2626', '#f97316', '#fef08a'],
 ];
 
-export function hashSeed(seed: string): number {
-  if (!seed) return 0;
-  let hash = 0;
-  for (let i = 0; i < seed.length; i++) {
-    hash = (hash << 5) - hash + seed.charCodeAt(i);
-    hash |= 0;
+/**
+ * High-entropy FNV-1a 32-bit hash algorithm for uniform dispersion
+ */
+export function hashString(str: string): number {
+  if (!str) return 0;
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
   }
-  return Math.abs(hash);
+  return h >>> 0;
+}
+
+export function hashSeed(seed: string): number {
+  return hashString(seed);
+}
+
+/**
+ * Generates or retrieves a persistent, user-specific browser fingerprint seed.
+ * Combines browser details, timeZone, screen geometry, and a persistent salt
+ * to ensure that text-generated folder thumbnails are uniquely generated for this user.
+ */
+export function getUserThumbnailSalt(): string {
+  if (typeof window === 'undefined') return 'server_seed';
+  try {
+    let salt = localStorage.getItem('fmsort_user_thumbnail_salt');
+    if (!salt) {
+      const parts = [
+        navigator.userAgent || '',
+        navigator.language || '',
+        Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+        window.screen?.width || 0,
+        window.screen?.height || 0,
+        window.screen?.colorDepth || 0,
+        navigator.hardwareConcurrency || 0,
+        Date.now().toString(36),
+        Math.random().toString(36).slice(2, 12),
+      ].join('::');
+      const hash = hashString(parts).toString(36);
+      salt = `usr_${hash}_${Date.now().toString(36).slice(-4)}`;
+      localStorage.setItem('fmsort_user_thumbnail_salt', salt);
+    }
+    return salt;
+  } catch {
+    return 'fallback_user_salt';
+  }
 }
 
 export function getFunkyPalette(seed: string): string[] {
-  const hash = hashSeed(seed || 'Crate');
-  return FUNKY_PALETTES[hash % FUNKY_PALETTES.length];
+  const hash = hashString(seed || 'Crate');
+  return FUNKY_PALETTES[hash % FUNKY_PALETTES.length] || FUNKY_PALETTES[0]!;
 }
 
 export function getFunkyVariant(seed: string): FunkyVariant {
-  const hash = hashSeed(seed || 'Crate');
+  const hash = hashString(seed || 'Crate');
   const variantHash = Math.floor(hash / FUNKY_PALETTES.length);
-  return FUNKY_VARIANTS[variantHash % FUNKY_VARIANTS.length];
+  return FUNKY_VARIANTS[variantHash % FUNKY_VARIANTS.length] || 'bauhaus';
 }
 
 export function getDiceBearUrl(
@@ -98,6 +184,7 @@ function getInitials(text?: string): string {
 }
 
 export interface CoverArtProps {
+  id?: string | number | null;
   src?: string | null;
   alt?: string;
   size?: number;
@@ -111,6 +198,7 @@ export interface CoverArtProps {
 }
 
 export const CoverArt: React.FC<CoverArtProps> = ({
+  id,
   src,
   alt = 'Cover',
   size = 28,
@@ -130,20 +218,25 @@ export const CoverArt: React.FC<CoverArtProps> = ({
 
   const isFolder = type === 'folder' || type === 'Folder';
   const isFunky = funky !== undefined ? funky : isFolder;
-  const effectiveSeed = (seed?.trim() || alt?.trim() || (isFolder ? 'Crate' : ''));
+  const baseSeed = (seed?.trim() || alt?.trim() || (isFolder ? 'Crate' : ''));
+  const userSalt = getUserThumbnailSalt();
+  const folderKey = id ? String(id) : '';
+  
+  // Every folder thumbnail is guaranteed unique: combines folder name, unique folder ID, and user browser fingerprint
+  const uniqueAvatarSeed = [baseSeed, folderKey, userSalt].filter(Boolean).join(':::');
   const borderRadius = rounded === 'full' ? '50%' : `${rounded}px`;
   // Folders always prioritize text-generated thumbnails (never taken over by child album or track covers)
   const hasValidImage = isFolder ? false : (!!src && !loadFailed && src.trim() !== '' && src !== '—');
 
   // If this is a folder (or explicitly funky), render funky text-generated thumbnail
   if (isFolder || (isFunky && !hasValidImage)) {
-    const palette = getFunkyPalette(effectiveSeed);
-    const chosenVariant = variant && variant !== 'auto' ? variant : getFunkyVariant(effectiveSeed);
+    const palette = getFunkyPalette(uniqueAvatarSeed);
+    const chosenVariant = variant && variant !== 'auto' ? variant : getFunkyVariant(uniqueAvatarSeed);
 
     return (
       <div
         className={`cover-art-wrapper funky-thumbnail ${className}`}
-        title={effectiveSeed || 'Crate'}
+        title={baseSeed || 'Crate'}
         style={{
           width: size,
           height: size,
@@ -164,7 +257,7 @@ export const CoverArt: React.FC<CoverArtProps> = ({
       >
         <Avatar
           size={size}
-          name={effectiveSeed}
+          name={uniqueAvatarSeed}
           variant={chosenVariant}
           colors={palette}
           square={rounded !== 'full'}
