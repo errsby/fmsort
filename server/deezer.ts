@@ -742,18 +742,28 @@ export async function getDecryptedTrackStream(trackId: string | number, arl?: st
       });
 
       if (uRes.ok) {
+        // Collect session cookies from uRes headers to prevent Invalid CSRF token on song.getData
+        const rawSetCookies = (uRes.headers as any).getSetCookie
+          ? (uRes.headers as any).getSetCookie()
+          : (uRes.headers.get('set-cookie') ? [uRes.headers.get('set-cookie')!] : []);
+        const sessionCookieParts = rawSetCookies
+          .map((c: string) => c.split(';')[0].trim())
+          .filter(Boolean)
+          .join('; ');
+        const sessionCookie = `arl=${cleanArl}${sessionCookieParts ? '; ' + sessionCookieParts : ''}`;
+
         const uData = await uRes.json();
         const apiToken = uData?.results?.checkForm || '';
         const licenseToken = uData?.results?.USER?.OPTIONS?.license_token || '';
 
-        // 2. Query track data for track_token
+        // 2. Query track data for track_token with matching session cookies
         const songUrl = `https://www.deezer.com/ajax/gw-light.php?method=song.getData&api_version=1.0&api_token=${encodeURIComponent(apiToken)}&input=3`;
         const sRes = await fetch(songUrl, {
           method: 'POST',
           headers: {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
             'Content-Type': 'application/json',
-            'Cookie': `arl=${cleanArl}`,
+            'Cookie': sessionCookie,
           },
           body: JSON.stringify({ SNG_ID: cleanId }),
         });
@@ -770,6 +780,7 @@ export async function getDecryptedTrackStream(trackId: string | number, arl?: st
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Content-Type': 'application/json',
+                'Cookie': sessionCookie,
               },
               body: JSON.stringify({
                 license_token: licenseToken,
@@ -779,7 +790,9 @@ export async function getDecryptedTrackStream(trackId: string | number, arl?: st
                     formats: [
                       { cipher: 'BF_CBC_STRIPE', format: 'MP3_320' },
                       { cipher: 'BF_CBC_STRIPE', format: 'MP3_128' },
+                      { cipher: 'BF_CBC_STRIPE', format: 'MP3_MISC' },
                       { cipher: 'BF_CBC_STRIPE', format: 'FLAC' },
+                      { cipher: 'NONE', format: 'MP3_128' },
                     ],
                   },
                 ],
@@ -789,10 +802,11 @@ export async function getDecryptedTrackStream(trackId: string | number, arl?: st
 
             if (mRes.ok) {
               const mData = await mRes.json();
-              const sources = mData?.data?.[0]?.media?.[0]?.sources;
+              const mediaObj = mData?.data?.[0]?.media?.[0];
+              const sources = mediaObj?.sources;
               if (sources && sources.length > 0 && sources[0].url) {
                 mediaUrl = sources[0].url;
-                isEncrypted = true;
+                isEncrypted = mediaObj?.cipher === 'BF_CBC_STRIPE';
               }
             }
           }
