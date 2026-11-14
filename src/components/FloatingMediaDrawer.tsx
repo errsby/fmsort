@@ -38,8 +38,8 @@ export const FloatingMediaDrawer: React.FC<Props> = ({ deezerSession }) => {
     return unsub;
   }, []);
 
-  // Show floating drawer only when music is actively playing (or paused during active session)
-  const isActivelyActive = Boolean(playerState.currentTrack && (playerState.isPlaying || playerState.currentTime > 0));
+  // Show floating drawer when music is actively playing, loading, or paused during active session
+  const isActivelyActive = Boolean(playerState.currentTrack && (playerState.isPlaying || playerState.isLoading || playerState.currentTime > 0));
   if (!isActivelyActive) return null;
 
   const track = playerState.currentTrack;

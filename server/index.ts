@@ -730,10 +730,13 @@ const server = Bun.serve({
           rawId = String(resolved);
         }
 
+        console.log(`[Stream Req] rawId=${rawId}, hasArl=${Boolean(arl)}, range=${req.headers.get('range') || 'none'}`);
         try {
           const trackId = rawId.replace(/^deezer-/, '');
+          const t0 = Date.now();
           const { buffer, mime } = await getDecryptedTrackStream(trackId, arl);
           const total = buffer.length;
+          console.log(`[Stream Success] ID #${trackId} in ${Date.now() - t0}ms, size: ${total} bytes, mime: ${mime}`);
 
           // HTTP Range request support for seeking/scrubbing
           const range = req.headers.get('range');
