@@ -710,6 +710,17 @@ function decryptDeezerBuffer(encryptedBuf: Buffer, trackId: string | number): Bu
   return Buffer.concat(chunks);
 }
 
+export function detectAudioMime(buf: Buffer, fallback = 'audio/mpeg'): string {
+  if (!buf || buf.length < 4) return fallback;
+  const magic = buf.subarray(0, 4).toString('ascii');
+  if (magic === 'fLaC') return 'audio/flac';
+  if (magic === 'OggS') return 'audio/ogg';
+  if (magic === 'RIFF') return 'audio/wav';
+  if (buf.length > 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp') return 'audio/mp4';
+  if (magic.startsWith('ID3') || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+  return fallback;
+}
+
 /**
  * Downloads and decrypts the audio stream for a Deezer track using the subscriber's ARL.
  */
@@ -807,10 +818,13 @@ export async function getDecryptedTrackStream(trackId: string | number, arl?: st
               const mData = await mRes.json();
               const mediaObj = mData?.data?.[0]?.media?.[0];
               const sources = mediaObj?.sources;
-              console.log(`[Deezer Stream] sources count: ${sources?.length || 0}, mData errors: ${JSON.stringify(mData?.data?.[0]?.errors || null)}`);
+              console.log(`[Deezer Stream] sources count: ${sources?.length || 0}, format: ${mediaObj?.format}`);
               if (sources && sources.length > 0 && sources[0].url) {
                 mediaUrl = sources[0].url;
                 isEncrypted = mediaObj?.cipher === 'BF_CBC_STRIPE';
+                if (mediaObj?.format === 'FLAC') {
+                  mime = 'audio/flac';
+                }
               }
             } else {
               const errTxt = await mRes.text();
@@ -884,8 +898,10 @@ export async function getDecryptedTrackStream(trackId: string | number, arl?: st
     throw new Error(`Unable to resolve Deezer audio stream for track ID #${cleanId}`);
   }
 
-  const result = { buffer: finalBuf, mime };
-  audioStreamCache.set(cacheKey, { buffer: finalBuf, mime, timestamp: Date.now() });
+  const detectedMime = detectAudioMime(finalBuf, mime);
+  console.log(`[Deezer Stream] Final buffer size: ${finalBuf.length}, MIME: ${detectedMime}`);
+  const result = { buffer: finalBuf, mime: detectedMime };
+  audioStreamCache.set(cacheKey, { buffer: finalBuf, mime: detectedMime, timestamp: Date.now() });
 
   // Limit cache size to 15 items
   if (audioStreamCache.size > 15) {

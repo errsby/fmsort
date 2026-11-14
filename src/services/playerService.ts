@@ -165,13 +165,16 @@ class PlayerService {
 
       this.audio.pause();
       this.audio.src = streamUrl;
-      this.audio.load();
 
       await this.audio.play();
       this.state.isPlaying = true;
       this.state.isLoading = false;
       this.notify();
     } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        // If user changed tracks or playback was superseded, cleanly ignore
+        return;
+      }
       console.warn('[playTrack error]', err);
       this.state.isLoading = false;
       this.state.isPlaying = false;

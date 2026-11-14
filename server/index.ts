@@ -711,7 +711,7 @@ const server = Bun.serve({
 
       // 12f. Deezer Decrypted Audio Stream: GET /api/deezer/stream/:id (or /api/deezer/stream/resolve)
       const deezerStreamMatch = path.match(/^\/api\/deezer\/stream\/(resolve|\d+|deezer-\d+)$/);
-      if (deezerStreamMatch && method === 'GET') {
+      if (deezerStreamMatch && (method === 'GET' || method === 'HEAD')) {
         let rawId = deezerStreamMatch[1];
         let arl = url.searchParams.get('arl') || req.headers.get('x-deezer-arl') || '';
         if (!arl) {
@@ -737,6 +737,18 @@ const server = Bun.serve({
           const { buffer, mime } = await getDecryptedTrackStream(trackId, arl);
           const total = buffer.length;
           console.log(`[Stream Success] ID #${trackId} in ${Date.now() - t0}ms, size: ${total} bytes, mime: ${mime}`);
+
+          if (method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                'Accept-Ranges': 'bytes',
+                'Content-Length': String(total),
+                'Content-Type': mime,
+                'Access-Control-Allow-Origin': '*',
+              },
+            });
+          }
 
           // HTTP Range request support for seeking/scrubbing
           const range = req.headers.get('range');
