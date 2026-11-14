@@ -3,6 +3,7 @@ import type { Track } from '../types';
 import { fmtDuration } from '../utils';
 import { updateTrack, deleteTrack, enrichTrackIsrc } from '../api';
 import { CoverArt } from './CoverArt';
+import { Play, Pause } from 'lucide-react';
 
 interface Props {
   track: Track | null;
@@ -10,6 +11,9 @@ interface Props {
   onClose: () => void;
   onTrackUpdated: () => void;
   onTrackDeleted: () => void;
+  isDlinked?: boolean;
+  isPlaying?: boolean;
+  onPlay?: (track: Track) => void;
 }
 
 export const TrackEditDrawer: React.FC<Props> = ({
@@ -18,6 +22,9 @@ export const TrackEditDrawer: React.FC<Props> = ({
   onClose,
   onTrackUpdated,
   onTrackDeleted,
+  isDlinked,
+  isPlaying,
+  onPlay,
 }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [formData, setFormData] = useState<Partial<Track>>({});
@@ -121,7 +128,7 @@ export const TrackEditDrawer: React.FC<Props> = ({
                 seed={track.al || track.t || track.a}
                 rounded={6}
               />
-              <div style={{ minWidth: 0, overflow: 'hidden' }}>
+              <div style={{ minWidth: 0, overflow: 'hidden', flex: 1 }}>
                 <h2 style={{ margin: '0 0 3px', fontSize: 17, color: '#fafafa', overflow: 'hidden', textOverflow: 'ellipsis' }}>{track.t}</h2>
                 <div style={{ color: 'var(--mu)', fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {track.a}
@@ -129,6 +136,29 @@ export const TrackEditDrawer: React.FC<Props> = ({
                 <div style={{ color: 'var(--mu)', fontSize: 12, opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {track.al}
                 </div>
+                {isDlinked && (
+                  <button
+                    type="button"
+                    onClick={() => onPlay?.(track)}
+                    style={{
+                      marginTop: 8,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      background: isPlaying ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 255, 255, 0.1)',
+                      color: isPlaying ? '#34d399' : '#f4f4f5',
+                      border: '1px solid rgba(255, 255, 255, 0.15)',
+                      padding: '4px 10px',
+                      borderRadius: 6,
+                      fontSize: 12,
+                      fontWeight: 500,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {isPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
+                    <span>{isPlaying ? 'Pause Deezer' : 'Play on Deezer'}</span>
+                  </button>
+                )}
               </div>
             </div>
 

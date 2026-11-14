@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react';
-import type { LibraryNode, Track, ColumnDef, ColumnKey, ClipboardState } from './types';
+import type { LibraryNode, Track, ColumnDef, ColumnKey, ClipboardState, DeezerSession } from './types';
 import {
   fetchTree,
   deleteTracksBatch,
@@ -19,6 +19,7 @@ import {
   saveSettings,
   toggleAlbumsCompleted,
   pasteItems,
+  linkDeezerArl,
   type SuggestedProject,
   type ArtistProfileData,
 } from './api';
@@ -49,6 +50,8 @@ import { ContextMenu } from './components/ContextMenu';
 import type { ContextMenuState } from './components/ContextMenu';
 import { ArtistProjectsSuggestions } from './components/ArtistProjectsSuggestions';
 import { ArtistProfileHeader } from './components/ArtistProfileHeader';
+import { FloatingMediaDrawer } from './components/FloatingMediaDrawer';
+import { playerService, type PlayerState } from './services/playerService';
 import {
   Search,
   FolderPlus,
@@ -82,6 +85,9 @@ import {
   X,
   GripHorizontal,
   RotateCcw,
+  Play,
+  Pause,
+  Loader2,
 } from 'lucide-react';
 
 const COLUMNS: ColumnDef[] = [
@@ -466,6 +472,69 @@ export const App: React.FC = () => {
   const [nodeToEdit, setNodeToEdit] = useState<LibraryNode | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [deezerSession, setDeezerSession] = useState<DeezerSession | null>(() => {
+    try {
+      const s = localStorage.getItem('fmsort_deezer_session');
+      if (s) return JSON.parse(s);
+      const a = localStorage.getItem('fmsort_deezer_arl');
+      if (a) return { isLinked: true, arl: a };
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const [playerState, setPlayerState] = useState<PlayerState>(playerService.getState());
+
+  useEffect(() => {
+    if (deezerSession?.arl) {
+      playerService.setArl(deezerSession.arl);
+    }
+  }, [deezerSession]);
+
+  useEffect(() => {
+    const unsub = playerService.subscribe(setPlayerState);
+    return unsub;
+  }, []);
+
+  const isDlinked = Boolean(deezerSession?.isLinked && deezerSession?.arl);
+
+  const handleLinkArl = async (arl: string): Promise<{ ok: boolean; error?: string }> => {
+    showToast('Connecting Deezer subscriber session...');
+    try {
+      const res = await linkDeezerArl(arl);
+      if (res.ok && res.user) {
+        const session: DeezerSession = {
+          isLinked: true,
+          arl: arl.trim(),
+          user: res.user,
+          linkedAt: new Date().toISOString(),
+        };
+        setDeezerSession(session);
+        localStorage.setItem('fmsort_deezer_session', JSON.stringify(session));
+        localStorage.setItem('fmsort_deezer_arl', arl.trim());
+        playerService.setArl(arl.trim());
+        showToast(`Linked Deezer as ${res.user.name} (${res.user.subscriptionType})`);
+        return { ok: true };
+      } else {
+        const err = res.error || 'Failed to verify ARL cookie with Deezer';
+        showToast(err);
+        return { ok: false, error: err };
+      }
+    } catch (e: any) {
+      const msg = e?.message || 'Error communicating with server';
+      showToast(msg);
+      return { ok: false, error: msg };
+    }
+  };
+
+  const handleUnlinkDeezer = () => {
+    playerService.stop();
+    playerService.setArl('');
+    setDeezerSession(null);
+    localStorage.removeItem('fmsort_deezer_session');
+    localStorage.removeItem('fmsort_deezer_arl');
+    showToast('Deezer account unlinked');
+  };
   const [statusEnabled, setStatusEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem('fmsort_status_enabled') === 'true';
@@ -3748,7 +3817,49 @@ export const App: React.FC = () => {
               return (
                 <td key={col.key} style={cellStyle}>
                   <div className="tree-node-cell" style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
-                    <span className="ar empty" style={{ width: 14 }} />
+                    {isDlinked ? (
+                      <button
+                        type="button"
+                        className="track-play-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const isCurrent = playerState.currentTrack?.id === t.id;
+                          if (isCurrent && playerState.isPlaying) {
+                            playerService.pause();
+                          } else if (isCurrent) {
+                            playerService.resume();
+                          } else {
+                            playerService.playTrack(t, sorted, deezerSession?.arl);
+                          }
+                        }}
+                        style={{
+                          background: playerState.currentTrack?.id === t.id && playerState.isPlaying ? 'rgba(16, 185, 129, 0.25)' : 'rgba(255, 255, 255, 0.08)',
+                          border: '1px solid ' + (playerState.currentTrack?.id === t.id ? '#10b981' : 'rgba(255, 255, 255, 0.15)'),
+                          color: playerState.currentTrack?.id === t.id ? '#10b981' : '#e4e4e7',
+                          cursor: 'pointer',
+                          padding: 0,
+                          borderRadius: '50%',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: 20,
+                          height: 20,
+                          flexShrink: 0,
+                          transition: 'all 0.15s ease',
+                        }}
+                        title={playerState.currentTrack?.id === t.id && playerState.isPlaying ? 'Pause' : 'Play on Deezer'}
+                      >
+                        {playerState.currentTrack?.id === t.id && playerState.isLoading ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : playerState.currentTrack?.id === t.id && playerState.isPlaying ? (
+                          <Pause size={10} fill="currentColor" />
+                        ) : (
+                          <Play size={10} fill="currentColor" style={{ marginLeft: 1 }} />
+                        )}
+                      </button>
+                    ) : (
+                      <span className="ar empty" style={{ width: 14 }} />
+                    )}
                     <CoverArt
                       id={t.id}
                       src={t.cover_url || n.cover_url}
@@ -4793,6 +4904,9 @@ export const App: React.FC = () => {
           setActiveTrack(null);
           loadTree(activeNodeId);
         }}
+        isDlinked={isDlinked}
+        isPlaying={playerState.isPlaying && playerState.currentTrack?.id === activeTrack?.id}
+        onPlay={t => playerService.playTrack(t, undefined, deezerSession?.arl)}
       />
 
       {/* Hybrid Search & Import Modal (Discogs + Deezer + MusicBrainz) */}
@@ -4847,7 +4961,15 @@ export const App: React.FC = () => {
         onClose={() => setCommandPaletteOpen(false)}
         allTreeNodes={tree}
         onSelectNode={selectNode}
+        deezerSession={deezerSession}
+        onLinkArl={handleLinkArl}
+        onUnlinkDeezer={handleUnlinkDeezer}
       />
+
+      {/* Floating Media Control Drawer (Only shown to dlink'd users when music is actively playing) */}
+      {isDlinked && (
+        <FloatingMediaDrawer deezerSession={deezerSession} />
+      )}
 
       {/* New Container Modal */}
       <NewContainerModal
@@ -4923,6 +5045,8 @@ export const App: React.FC = () => {
       <ContextMenu
         state={contextMenu}
         onClose={() => setContextMenu(prev => ({ ...prev, isOpen: false }))}
+        isDlinked={isDlinked}
+        onPlayDeezerTrack={track => playerService.playTrack(track, undefined, deezerSession?.arl)}
         statusEnabled={statusEnabled}
         isAlbumCompleted={(artist, album) => isAlbumCompleted(artist, album, completedAlbumKeys)}
         onToggleAlbumCompleted={handleToggleAlbumCompleted}

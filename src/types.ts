@@ -173,3 +173,19 @@ export interface ClipboardState {
   label: string;
 }
 
+export interface DeezerUser {
+  id: number;
+  name: string;
+  email?: string;
+  isSubscriber: boolean;
+  subscriptionType: string;
+  picture?: string;
+}
+
+export interface DeezerSession {
+  isLinked: boolean;
+  arl?: string;
+  user?: DeezerUser;
+  linkedAt?: string;
+}
+

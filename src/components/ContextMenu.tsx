@@ -28,6 +28,7 @@ import {
   FolderPlus,
   SlidersHorizontal,
   ShieldCheck,
+  Play,
 } from 'lucide-react';
 
 export type ContextTarget =
@@ -47,6 +48,8 @@ interface Props {
   state: ContextMenuState;
   onClose: () => void;
   // Track actions
+  onPlayDeezerTrack?: (track: Track) => void;
+  isDlinked?: boolean;
   onInspectTrack?: (track: Track) => void;
   onResolveIsrc?: (track: Track) => void;
   onBatchResolveIsrc?: (trackIds: number[]) => void;
@@ -97,6 +100,8 @@ interface Props {
 export const ContextMenu: React.FC<Props> = ({
   state,
   onClose,
+  onPlayDeezerTrack,
+  isDlinked,
   onInspectTrack,
   onResolveIsrc,
   onBatchResolveIsrc,
@@ -467,6 +472,21 @@ export const ContextMenu: React.FC<Props> = ({
           )}
 
           {/* Primary Track Actions */}
+          {isDlinked && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onPlayDeezerTrack?.(track);
+              }}
+              style={{ color: '#34d399' }}
+            >
+              <Play size={14} fill="currentColor" />
+              <span className="ctx-item-label">Play on Deezer</span>
+            </button>
+          )}
+
           <button
             type="button"
             className="ctx-item"

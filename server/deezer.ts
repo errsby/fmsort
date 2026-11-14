@@ -1,6 +1,7 @@
 /**
  * Deezer API Service - Instant, Key-less Music Search & Tracklists
  */
+import crypto from 'crypto';
 
 export interface DeezerArtistSummary {
   id: number;
@@ -552,4 +553,308 @@ export async function getArtistSuggestedProjects(artistName: string): Promise<Su
     console.warn('[getArtistSuggestedProjects error]', err.message);
     return [];
   }
+}
+
+// -------------------------------------------------------------
+// Deezer Subscriber ARL Validation & Web Audio Stream Decryption
+// -------------------------------------------------------------
+
+export interface DeezerArlValidationResult {
+  ok: boolean;
+  user?: {
+    id: number;
+    name: string;
+    email?: string;
+    isSubscriber: boolean;
+    subscriptionType: string;
+    picture?: string;
+  };
+  error?: string;
+}
+
+/**
+ * Validates a Deezer ARL cookie with Deezer's internal gateway (gw-light).
+ * Returns user profile info and subscription status if valid.
+ */
+export async function validateDeezerArl(arl: string): Promise<DeezerArlValidationResult> {
+  const cleanArl = (arl || '').trim();
+  if (!cleanArl) {
+    return { ok: false, error: 'Empty ARL token provided' };
+  }
+
+  try {
+    const url = 'https://www.deezer.com/ajax/gw-light.php?method=deezer.getUserData&api_version=1.0&api_token=&input=3';
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Content-Type': 'application/json',
+        'Cookie': `arl=${cleanArl}`,
+      },
+      body: JSON.stringify({}),
+    });
+
+    if (!res.ok) {
+      return { ok: false, error: `Deezer gateway returned status ${res.status}` };
+    }
+
+    const data = await res.json();
+    const results = data?.results;
+    const user = results?.USER;
+
+    if (!user || !user.USER_ID || user.USER_ID === 0) {
+      return { ok: false, error: 'Invalid or expired Deezer ARL cookie session' };
+    }
+
+    const options = user.OPTIONS || {};
+    const isLossless = Boolean(options.web_lossless);
+    const isHq = Boolean(options.web_hq);
+    const isSubscriber = isLossless || isHq || Boolean(options.license_token);
+    const subscriptionType = isLossless ? 'HiFi' : isHq ? 'Premium' : isSubscriber ? 'Subscriber' : 'Free';
+
+    return {
+      ok: true,
+      user: {
+        id: user.USER_ID,
+        name: user.BLOG_NAME || user.FIRST_NAME || user.EMAIL || `Deezer User #${user.USER_ID}`,
+        email: user.EMAIL,
+        isSubscriber,
+        subscriptionType,
+        picture: user.USER_PICTURE ? `https://e-cdns-images.dzcdn.net/images/user/${user.USER_PICTURE}/250x250-000000-80-0-0.jpg` : undefined,
+      },
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to connect to Deezer' };
+  }
+}
+
+/**
+ * Resolves a track's title, artist, and optional ISRC to a Deezer track ID.
+ */
+export async function resolveDeezerTrackId(title: string, artist: string, isrc?: string): Promise<number | null> {
+  const cleanTitle = (title || '').trim();
+  const cleanArtist = (artist || '').trim();
+  const cleanIsrc = (isrc || '').replace(/[- ]/g, '').toUpperCase();
+
+  // 1. Try direct ISRC lookup
+  if (/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(cleanIsrc)) {
+    try {
+      const isrcUrl = `https://api.deezer.com/track/isrc:${encodeURIComponent(cleanIsrc)}`;
+      const res = await fetch(isrcUrl, {
+        headers: {
+          'User-Agent': 'FMSort/1.0.0 ( https://github.com/err/fmsort )',
+          'Accept': 'application/json',
+        },
+      });
+      if (res.ok) {
+        const item = await res.json();
+        if (item && item.id && !item.error) {
+          return item.id;
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Search by artist and title
+  if (cleanTitle || cleanArtist) {
+    const query = `${cleanArtist} ${cleanTitle}`.trim();
+    const tracks = await searchDeezerTracks(query);
+    if (tracks && tracks.length > 0 && tracks[0]) {
+      return tracks[0].id;
+    }
+  }
+
+  return null;
+}
+
+// In-memory audio cache for decrypted track buffers (enables instant seeking & Range requests)
+const audioStreamCache = new Map<string, { buffer: Buffer; mime: string; timestamp: number }>();
+const AUDIO_STREAM_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+function getBlowfishKey(trackId: string | number): Buffer {
+  const SECRET = 'g4el58wc0zvf9na1';
+  const idMd5 = crypto.createHash('md5').update(String(trackId)).digest('hex');
+  const keyBuf = Buffer.alloc(16);
+  for (let i = 0; i < 16; i++) {
+    keyBuf[i] = idMd5.charCodeAt(i) ^ idMd5.charCodeAt(i + 16) ^ SECRET.charCodeAt(i);
+  }
+  return keyBuf;
+}
+
+function decryptDeezerBuffer(encryptedBuf: Buffer, trackId: string | number): Buffer {
+  const bfKey = getBlowfishKey(trackId);
+  const iv = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+  const chunkSize = 2048;
+  const total = encryptedBuf.length;
+  const chunks: Buffer[] = [];
+  let chunkIdx = 0;
+
+  for (let offset = 0; offset < total; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, total);
+    let chunk = encryptedBuf.subarray(offset, end);
+
+    // Every 3rd chunk (chunkIdx % 3 === 0) of full size 2048 is encrypted with Blowfish-CBC
+    if (chunkIdx % 3 === 0 && chunk.length === chunkSize) {
+      try {
+        const decipher = crypto.createDecipheriv('bf-cbc', bfKey, iv);
+        decipher.setAutoPadding(false);
+        chunk = Buffer.concat([decipher.update(chunk), decipher.final()]);
+      } catch (e) {
+        console.warn(`[Deezer Blowfish decrypt warning at chunk ${chunkIdx}]`, e);
+      }
+    }
+
+    chunks.push(chunk);
+    chunkIdx++;
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Downloads and decrypts the audio stream for a Deezer track using the subscriber's ARL.
+ */
+export async function getDecryptedTrackStream(trackId: string | number, arl?: string): Promise<{ buffer: Buffer; mime: string }> {
+  const cleanId = String(trackId).replace(/^deezer-/, '');
+  const cleanArl = (arl || '').trim();
+  const cacheKey = `${cleanId}:${cleanArl ? 'sub' : 'free'}`;
+
+  const cached = audioStreamCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < AUDIO_STREAM_TTL_MS) {
+    return { buffer: cached.buffer, mime: cached.mime };
+  }
+
+  let mediaUrl = '';
+  let isEncrypted = false;
+  let mime = 'audio/mpeg';
+
+  if (cleanArl) {
+    try {
+      // 1. Get user data for checkForm token and license_token
+      const gwUrl = 'https://www.deezer.com/ajax/gw-light.php?method=deezer.getUserData&api_version=1.0&api_token=&input=3';
+      const uRes = await fetch(gwUrl, {
+        method: 'POST',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Content-Type': 'application/json',
+          'Cookie': `arl=${cleanArl}`,
+        },
+        body: JSON.stringify({}),
+      });
+
+      if (uRes.ok) {
+        const uData = await uRes.json();
+        const apiToken = uData?.results?.checkForm || '';
+        const licenseToken = uData?.results?.USER?.OPTIONS?.license_token || '';
+
+        // 2. Query track data for track_token
+        const songUrl = `https://www.deezer.com/ajax/gw-light.php?method=song.getData&api_version=1.0&api_token=${encodeURIComponent(apiToken)}&input=3`;
+        const sRes = await fetch(songUrl, {
+          method: 'POST',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Content-Type': 'application/json',
+            'Cookie': `arl=${cleanArl}`,
+          },
+          body: JSON.stringify({ SNG_ID: cleanId }),
+        });
+
+        if (sRes.ok) {
+          const sData = await sRes.json();
+          const trackToken = sData?.results?.TRACK_TOKEN;
+          const fallbackPreview = sData?.results?.MEDIA?.[0]?.HREF || sData?.results?.PREVIEW;
+
+          // 3. Request audio stream CDN URL
+          if (licenseToken && trackToken) {
+            const mRes = await fetch('https://media.deezer.com/v1/get_url', {
+              method: 'POST',
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                license_token: licenseToken,
+                media: [
+                  {
+                    type: 'FULL',
+                    formats: [
+                      { cipher: 'BF_CBC_STRIPE', format: 'MP3_320' },
+                      { cipher: 'BF_CBC_STRIPE', format: 'MP3_128' },
+                      { cipher: 'BF_CBC_STRIPE', format: 'FLAC' },
+                    ],
+                  },
+                ],
+                track_tokens: [trackToken],
+              }),
+            });
+
+            if (mRes.ok) {
+              const mData = await mRes.json();
+              const sources = mData?.data?.[0]?.media?.[0]?.sources;
+              if (sources && sources.length > 0 && sources[0].url) {
+                mediaUrl = sources[0].url;
+                isEncrypted = true;
+              }
+            }
+          }
+
+          if (!mediaUrl && fallbackPreview) {
+            mediaUrl = fallbackPreview;
+            isEncrypted = false;
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Deezer subscriber stream lookup error]', err?.message);
+    }
+  }
+
+  // Fallback to public Deezer 30s preview if not subscribed or stream URL resolution failed
+  if (!mediaUrl) {
+    try {
+      const pRes = await fetch(`https://api.deezer.com/track/${cleanId}`, {
+        headers: {
+          'User-Agent': 'FMSort/1.0.0 ( https://github.com/err/fmsort )',
+          'Accept': 'application/json',
+        },
+      });
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        if (pData?.preview) {
+          mediaUrl = pData.preview;
+          isEncrypted = false;
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Deezer preview fetch error]', err?.message);
+    }
+  }
+
+  if (!mediaUrl) {
+    throw new Error(`Unable to resolve Deezer audio stream for track ID #${cleanId}`);
+  }
+
+  const audioRes = await fetch(mediaUrl, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    },
+  });
+
+  if (!audioRes.ok) {
+    throw new Error(`CDN returned status ${audioRes.status}`);
+  }
+
+  const arrayBuf = await audioRes.arrayBuffer();
+  const rawBuf = Buffer.from(arrayBuf);
+  const finalBuf = isEncrypted ? decryptDeezerBuffer(rawBuf, cleanId) : rawBuf;
+
+  const result = { buffer: finalBuf, mime };
+  audioStreamCache.set(cacheKey, { buffer: finalBuf, mime, timestamp: Date.now() });
+
+  // Limit cache size to 15 items
+  if (audioStreamCache.size > 15) {
+    const oldestKey = audioStreamCache.keys().next().value;
+    if (oldestKey) audioStreamCache.delete(oldestKey);
+  }
+
+  return result;
 }

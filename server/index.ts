@@ -41,6 +41,9 @@ import {
   getDeezerReleaseDetails,
   lookupIsrc,
   getArtistSuggestedProjects,
+  validateDeezerArl,
+  resolveDeezerTrackId,
+  getDecryptedTrackStream,
 } from './deezer';
 import { getArtistProfile } from './artistProfile';
 import {
@@ -689,6 +692,92 @@ const server = Bun.serve({
         return json(profile);
       }
 
+      // 12d. Deezer Subscriber ARL Link: POST /api/deezer/link-arl
+      if (path === '/api/deezer/link-arl' && method === 'POST') {
+        const body = await req.json().catch(() => ({}));
+        const arl = body?.arl || '';
+        const result = await validateDeezerArl(arl);
+        return json(result);
+      }
+
+      // 12e. Deezer Track Resolve: GET /api/deezer/resolve?title=...&artist=...&isrc=...
+      if (path === '/api/deezer/resolve' && method === 'GET') {
+        const title = url.searchParams.get('title') || '';
+        const artist = url.searchParams.get('artist') || '';
+        const isrc = url.searchParams.get('isrc') || '';
+        const trackId = await resolveDeezerTrackId(title, artist, isrc);
+        return json({ trackId });
+      }
+
+      // 12f. Deezer Decrypted Audio Stream: GET /api/deezer/stream/:id (or /api/deezer/stream/resolve)
+      const deezerStreamMatch = path.match(/^\/api\/deezer\/stream\/(resolve|\d+|deezer-\d+)$/);
+      if (deezerStreamMatch && method === 'GET') {
+        let rawId = deezerStreamMatch[1];
+        let arl = url.searchParams.get('arl') || req.headers.get('x-deezer-arl') || '';
+        if (!arl) {
+          const authHeader = req.headers.get('authorization') || '';
+          if (authHeader.startsWith('Bearer ')) arl = authHeader.replace('Bearer ', '').trim();
+        }
+
+        if (rawId === 'resolve') {
+          const title = url.searchParams.get('title') || '';
+          const artist = url.searchParams.get('artist') || '';
+          const isrc = url.searchParams.get('isrc') || '';
+          const resolved = await resolveDeezerTrackId(title, artist, isrc);
+          if (!resolved) {
+            return errorJson('Could not resolve track on Deezer', 404);
+          }
+          rawId = String(resolved);
+        }
+
+        try {
+          const trackId = rawId.replace(/^deezer-/, '');
+          const { buffer, mime } = await getDecryptedTrackStream(trackId, arl);
+          const total = buffer.length;
+
+          // HTTP Range request support for seeking/scrubbing
+          const range = req.headers.get('range');
+          if (range) {
+            const parts = range.replace(/bytes=/, '').split('-');
+            const start = parseInt(parts[0], 10);
+            const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
+            if (start >= total || end >= total) {
+              return new Response(null, {
+                status: 416,
+                headers: {
+                  'Content-Range': `bytes */${total}`,
+                  'Access-Control-Allow-Origin': '*',
+                },
+              });
+            }
+            const chunk = buffer.subarray(start, end + 1);
+            return new Response(chunk, {
+              status: 206,
+              headers: {
+                'Content-Range': `bytes ${start}-${end}/${total}`,
+                'Accept-Ranges': 'bytes',
+                'Content-Length': String(chunk.length),
+                'Content-Type': mime,
+                'Access-Control-Allow-Origin': '*',
+              },
+            });
+          }
+
+          return new Response(buffer, {
+            status: 200,
+            headers: {
+              'Accept-Ranges': 'bytes',
+              'Content-Length': String(total),
+              'Content-Type': mime,
+              'Access-Control-Allow-Origin': '*',
+            },
+          });
+        } catch (err: any) {
+          console.warn('[Deezer audio stream error]', err?.message);
+          return errorJson(err?.message || 'Failed to stream audio', 500);
+        }
+      }
+
       // 13. Unified Universal Import: POST /api/releases/import
       if (path === '/api/releases/import' && method === 'POST') {
         const body = await req.json();
@@ -1107,6 +1196,11 @@ const server = Bun.serve({
         const updatedArray = cleanLegacyKeys(Array.from(currentKeys));
         setSetting('completed_album_keys', JSON.stringify(updatedArray));
         return json({ success: true, completedAlbumKeys: updatedArray });
+      }
+
+      // If path is under /api/, never return HTML
+      if (path.startsWith('/api/')) {
+        return errorJson(`API endpoint not found: ${path}`, 404);
       }
 
       // 15. Static fallback if dist exists
