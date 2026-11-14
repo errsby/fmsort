@@ -130,11 +130,9 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
-[tabindex]:focus-visible,
 [role="button"]:focus-visible,
-[role="treeitem"]:focus-visible,
 [role="row"]:focus-visible {
-  outline: 2px solid rgba(139, 92, 246, 0.9);
+  outline: 1.5px solid rgba(255, 255, 255, 0.25);
   outline-offset: 1px;
 }
 
@@ -1705,22 +1703,27 @@ aside#side {
 }
 
 .n.on {
-  background: rgba(255, 255, 255, 0.05);
-  color: #f4f4f5;
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: #f4f4f5 !important;
+  outline: none !important;
+  box-shadow: none !important;
 }
 
 .n.is-selected {
   background: rgba(255, 255, 255, 0.08) !important;
   color: #ffffff !important;
   border-left: none !important;
+  outline: none !important;
+  box-shadow: none !important;
 }
 
+.n:focus,
 .n:focus-visible,
 .n.is-keyboard-focused {
-  outline: 2px solid rgba(139, 92, 246, 0.9) !important;
-  outline-offset: -1px;
-  background: rgba(139, 92, 246, 0.16) !important;
-  color: #ffffff !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: #f4f4f5 !important;
 }
 
 .ty {
@@ -5314,28 +5317,22 @@ tr.h.is-selected td {
   color: #f87171;
 }
 
-/* Tree node action buttons (pin, reorder, manage) */
+/* Tree node action buttons (pin, reorder, manage) - ONLY shown upon hover */
 .tree-node-actions {
-  display: flex;
+  display: none !important;
   align-items: center;
   gap: 2px;
   margin-left: auto;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s ease;
 }
 
-.n:hover .tree-node-actions,
-.n:focus-within .tree-node-actions,
-.n.is-keyboard-focused .tree-node-actions {
-  opacity: 1;
-  pointer-events: auto;
+.n:hover .tree-node-actions {
+  display: flex !important;
 }
 
 .tree-pin-btn,
 .tree-reorder-btn,
 .node-more-btn {
-  display: inline-flex;
+  display: none !important;
   align-items: center;
   justify-content: center;
   width: 18px;
@@ -5346,20 +5343,13 @@ tr.h.is-selected td {
   color: #71717a;
   cursor: pointer;
   padding: 0;
-  transition: background 0.12s ease, color 0.12s ease, outline 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
-/* Ensure pin button on items is only shown on hover or focus */
-.tree-pin-btn {
-  opacity: 0;
-  pointer-events: none;
-}
-
+/* Ensure pin and more buttons on items are STRICTLY only shown upon hover */
 .n:hover .tree-pin-btn,
-.n:focus-within .tree-pin-btn,
-.n.is-keyboard-focused .tree-pin-btn {
-  opacity: 1;
-  pointer-events: auto;
+.n:hover .node-more-btn {
+  display: inline-flex !important;
 }
 
 .tree-pin-btn:hover,
@@ -5372,9 +5362,9 @@ tr.h.is-selected td {
 .tree-pin-btn:focus-visible,
 .tree-reorder-btn:focus-visible,
 .node-more-btn:focus-visible {
-  outline: 2px solid rgba(139, 92, 246, 0.95);
+  outline: 1px solid rgba(255, 255, 255, 0.3) !important;
   outline-offset: 1px;
-  background: rgba(139, 92, 246, 0.25);
+  background: rgba(255, 255, 255, 0.1) !important;
   color: #ffffff;
 }
 
@@ -5384,9 +5374,9 @@ tr.h.is-selected td {
 
 /* Table rows keyboard navigation & action buttons */
 .t:focus-visible {
-  outline: 2px solid rgba(139, 92, 246, 0.9) !important;
+  outline: 1.5px solid rgba(255, 255, 255, 0.25) !important;
   outline-offset: -1px;
-  background: rgba(139, 92, 246, 0.12) !important;
+  background: rgba(255, 255, 255, 0.05) !important;
 }
 
 .t .node-more-btn {
@@ -5403,7 +5393,7 @@ tr.h.is-selected td {
 
 .drawer-cmdk-trigger-btn:focus-visible,
 .drawer-pin-compact-btn:focus-visible {
-  outline: 2px solid rgba(139, 92, 246, 0.95);
+  outline: 1.5px solid rgba(255, 255, 255, 0.3);
   outline-offset: 1px;
 }
 
@@ -5462,9 +5452,9 @@ tr.h.is-selected td {
 }
 
 .workspace-chip:focus-visible {
-  outline: 2px solid rgba(139, 92, 246, 0.95) !important;
+  outline: 1.5px solid rgba(255, 255, 255, 0.35) !important;
   outline-offset: 1px !important;
-  border-color: rgba(139, 92, 246, 0.8) !important;
+  border-color: rgba(255, 255, 255, 0.3) !important;
 }
 
 .workspace-chip.active {
@@ -5937,28 +5927,6 @@ tr.h.is-selected td {
   border-radius: 12px 0 0 12px;
 }
 
-/* Dock/Undock toggle button in library drawer header */
-.drawer-dock-toggle-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #71717a;
-  cursor: pointer;
-  transition: all 0.14s ease;
-  padding: 0;
-  flex-shrink: 0;
-}
-
-.drawer-dock-toggle-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.14);
-  color: #fafafa;
-}
 
 /* Corner Vertical Resize Handles (Active on any corner) */
 .drawer-corner-resize {
@@ -6159,11 +6127,6 @@ tr.h.is-selected td {
   color: #f59e0b;
 }
 
-/* Yellow Arrow for Pinned Crates */
-.ar.is-pinned-arrow,
-.ar.pinned-arrow {
-  color: #f59e0b !important;
-}
 
 /* Directory Tree List with Smooth Scrolling at Max Resizing */
 .drawer-tree-list {

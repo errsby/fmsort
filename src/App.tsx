@@ -82,9 +82,6 @@ import {
   X,
   GripHorizontal,
   RotateCcw,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelLeft,
 } from 'lucide-react';
 
 const COLUMNS: ColumnDef[] = [
@@ -721,40 +718,45 @@ export const App: React.FC = () => {
     }
   };
 
-  // Workspace Drawer Max Width Constraint (Stops sizing horizontally if conflicting with Lib Drawer)
+  // Workspace Drawer Max Width Constraint (Stops sizing horizontally ONLY if genuinely conflicting with Lib Drawer)
   const wsMaxWidth = useMemo(() => {
     if (!treeDropdownOpen) return undefined;
 
     const wsX = wsDrawerPosition ? wsDrawerPosition.x : 16;
     const wsY = wsDrawerPosition ? wsDrawerPosition.y : (typeof window !== 'undefined' ? window.innerHeight - 54 : 700);
+    const winW = typeof window !== 'undefined' ? window.innerWidth : 1200;
 
-    // If library drawer has a custom position
+    // When library drawer is docked as a sidebar, ws drawer should never be shrunk when nowhere near overlap
+    if (libDockSide === 'left') {
+      if (!wsDrawerPosition || wsX >= menuWidth) {
+        return undefined;
+      }
+      return undefined;
+    }
+
+    if (libDockSide === 'right') {
+      if (!wsDrawerPosition || wsX + 260 < winW - menuWidth) {
+        return undefined;
+      }
+      const available = winW - menuWidth - wsX - 16;
+      return available > 160 ? `${available}px` : undefined;
+    }
+
+    // Floating mode: only shrink if there is genuine vertical and horizontal overlap
     if (menuPosition) {
       const libX = menuPosition.x;
       const libY = menuPosition.y;
-      const libW = menuWidth;
       const libH = menuHeight;
-
-      // Check vertical conflict
       const wsH = 38;
       const verticalConflict = !(wsY + wsH < libY || wsY > libY + libH);
 
-      // If library drawer is to the right and vertically in conflict or nearby
-      if (libX > wsX && verticalConflict) {
+      if (verticalConflict && libX > wsX && libX < wsX + 600) {
         return `${Math.max(160, libX - wsX - 8)}px`;
       }
-
-      // If lib drawer is aligned on the left or overlapping
-      if (Math.abs(libX - wsX) < 40) {
-        return `${Math.max(160, libW)}px`;
-      }
-    } else {
-      // Default docked position: lib drawer sits directly above/aligned with ws drawer
-      return `${Math.max(160, menuWidth)}px`;
     }
 
     return undefined;
-  }, [treeDropdownOpen, menuWidth, menuHeight, menuPosition, wsDrawerPosition]);
+  }, [treeDropdownOpen, libDockSide, menuWidth, menuHeight, menuPosition, wsDrawerPosition]);
 
   const firstSelectedTrack = useMemo(() => {
     if (selectedTrackIds.size === 0) return null;
@@ -843,19 +845,12 @@ export const App: React.FC = () => {
   // Library Drawer Keyboard Navigation State
   const [focusedLibNodeId, setFocusedLibNodeId] = useState<string | null>(null);
 
-  // Initialize focus when Library Drawer opens
+  // Clear keyboard focus when Library Drawer closes
   useEffect(() => {
-    if (treeDropdownOpen) {
-      const visible = flattenVisibleTree(displayedNavNodes, openNodes);
-      if (activeNodeId && visible.some(n => n.id === activeNodeId)) {
-        setFocusedLibNodeId(activeNodeId);
-      } else if (visible.length > 0) {
-        setFocusedLibNodeId(visible[0].id);
-      }
-    } else {
+    if (!treeDropdownOpen) {
       setFocusedLibNodeId(null);
     }
-  }, [treeDropdownOpen, displayedNavNodes, openNodes, activeNodeId]);
+  }, [treeDropdownOpen]);
 
   // Keep focused tree item visible in scroll view and focused
   useEffect(() => {
@@ -3495,7 +3490,6 @@ export const App: React.FC = () => {
           tabIndex={0}
           role="treeitem"
           aria-selected={isActive || isSelected}
-          onFocus={() => setFocusedLibNodeId(n.id)}
           onClick={(e) => {
             if (e.shiftKey && lastSelectedNodeIdRef.current) {
               e.stopPropagation();
@@ -3548,11 +3542,10 @@ export const App: React.FC = () => {
           onDrop={e => handleNodeDrop(e, n)}
         >
           <span
-            className={`ar ${isOpen ? 'o' : ''} ${isPinned ? 'is-pinned-arrow' : ''}`}
+            className={`ar ${isOpen ? 'o' : ''}`}
             onClick={e => (hasChildren ? toggleNodeExpansion(n.id, e) : undefined)}
-            style={isPinned ? { color: '#f59e0b' } : undefined}
           >
-            {hasChildren || isPinned ? '›' : ''}
+            {hasChildren ? '›' : ''}
           </span>
           <CoverArt
             id={n.id}
@@ -3663,15 +3656,14 @@ export const App: React.FC = () => {
           title={openWs ? `Switch to "${n.name}" workspace` : `Open "${n.name}" in new workspace`}
         >
           <span
-            className={`ar ${isOpen ? 'o' : ''} ${isPinned ? 'is-pinned-arrow' : ''}`}
+            className={`ar ${isOpen ? 'o' : ''}`}
             onClick={e => {
               if (hasChildren) {
                 toggleNodeExpansion(n.id, e);
               }
             }}
-            style={isPinned ? { color: '#f59e0b' } : undefined}
           >
-            {hasChildren || isPinned ? '›' : ''}
+            {hasChildren ? '›' : ''}
           </span>
           <CoverArt
             id={n.id}
@@ -4083,35 +4075,14 @@ export const App: React.FC = () => {
               if (visible.length > 0) setFocusedLibNodeId(visible[0].id);
             } else if (e.key === 'ArrowRight') {
               e.preventDefault();
-              const dockBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-dock-toggle-btn');
-              dockBtn?.focus();
+              const pinBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-pin-compact-btn');
+              pinBtn?.focus();
             }
           }}
         >
           <Search size={12} className="drawer-cmdk-icon" />
           <span className="drawer-cmdk-label">Search library &amp; commands...</span>
           <kbd className="drawer-cmdk-kbd">⌘K</kbd>
-        </button>
-
-        {/* Dock / Undock quick action button */}
-        <button
-          type="button"
-          className="drawer-dock-toggle-btn"
-          tabIndex={0}
-          onClick={() => {
-            if (libDockSide === 'floating') {
-              setLibDockSide('left');
-              setMenuPosition(null);
-            } else {
-              setLibDockSide('floating');
-              setMenuPosition(null);
-            }
-          }}
-          onMouseDown={e => e.stopPropagation()}
-          title={libDockSide === 'floating' ? "Dock as left sidebar" : "Undock to floating drawer"}
-          aria-label={libDockSide === 'floating' ? "Dock sidebar" : "Undock sidebar"}
-        >
-          {libDockSide === 'floating' ? <PanelLeftClose size={12} /> : <PanelLeftOpen size={12} />}
         </button>
 
         {/* Compact Simple Pin Button */}
@@ -4130,8 +4101,8 @@ export const App: React.FC = () => {
               if (visible.length > 0) setFocusedLibNodeId(visible[0].id);
             } else if (e.key === 'ArrowLeft') {
               e.preventDefault();
-              const dockBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-dock-toggle-btn');
-              dockBtn?.focus();
+              const cmdkBtn = dropdownContainerRef.current?.querySelector<HTMLElement>('.drawer-cmdk-trigger-btn');
+              cmdkBtn?.focus();
             }
           }}
         >
