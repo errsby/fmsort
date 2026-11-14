@@ -98,6 +98,320 @@ export function hashSeed(seed: string): number {
 }
 
 /**
+ * Deterministic pseudo-random number generator [0, 1) seeded by string hash.
+ * Guarantees zero flickering while providing rich mathematical randomness.
+ */
+export function createPRNG(seedStr: string): () => number {
+  let s = hashString(seedStr) || 123456789;
+  return () => {
+    s = Math.imul(s ^ (s >>> 16), 2246822507);
+    s = Math.imul(s ^ (s >>> 13), 3266489909);
+    s = (s ^ (s >>> 16)) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/**
+ * Pure SVG Generative Cover Art Engine.
+ * Generates dynamic mathematical shapes, rotating faceted prisms, concentric audio rings,
+ * sweeping sonic ribbons, and multi-stop mesh gradients.
+ * Completely eliminates flat solid colors, noise pixels, and static-like splots.
+ */
+interface GenerativeCoverProps {
+  seed: string;
+  size: number;
+  rounded: number | 'full';
+}
+
+export const GenerativeCover: React.FC<GenerativeCoverProps> = ({ seed, size, rounded }) => {
+  const prng = createPRNG(seed);
+  const palette = getFunkyPalette(seed);
+  const c0 = palette[0] || '#0f172a';
+  const c1 = palette[1] || '#6366f1';
+  const c2 = palette[2] || '#ec4899';
+  const c3 = palette[3] || '#06b6d4';
+  const c4 = palette[4] || '#f59e0b';
+
+  // Scoped unique ID prefix for SVG gradients to prevent DOM ID collisions
+  const gid = `gc_${(hashString(seed) % 10000000).toString(36)}`;
+
+  // Multi-stop background gradient angle
+  const bgAngle = Math.floor(prng() * 360);
+  const bgRad = (bgAngle * Math.PI) / 180;
+  const bgX1 = Math.round(50 - Math.cos(bgRad) * 50);
+  const bgY1 = Math.round(50 - Math.sin(bgRad) * 50);
+  const bgX2 = Math.round(50 + Math.cos(bgRad) * 50);
+  const bgY2 = Math.round(50 + Math.sin(bgRad) * 50);
+
+  // Pick 1 of 5 generative geometric composition styles
+  const styleIdx = Math.floor(prng() * 5);
+  const borderRadius = rounded === 'full' ? '50%' : `${rounded}px`;
+
+  const renderShapes = () => {
+    switch (styleIdx) {
+      // Style 0: Geometric Facets & Rotated Prisms
+      case 0: {
+        const rot1 = Math.round(prng() * 60 - 30);
+        const rot2 = Math.round(prng() * 90 + 20);
+        const polySize1 = Math.round(prng() * 20 + 35);
+        const polySize2 = Math.round(prng() * 25 + 40);
+        return (
+          <>
+            <polygon
+              points={`50,${50 - polySize1} ${50 + polySize1},50 50,${50 + polySize1} ${50 - polySize1},50`}
+              fill={`url(#${gid}_grad1)`}
+              transform={`rotate(${rot1} 50 50)`}
+              opacity="0.85"
+            />
+            <rect
+              x={50 - polySize2 / 2}
+              y={50 - polySize2 / 2}
+              width={polySize2}
+              height={polySize2}
+              rx={prng() > 0.5 ? 8 : 2}
+              fill={`url(#${gid}_grad2)`}
+              transform={`rotate(${rot2} 50 50)`}
+              opacity="0.75"
+              style={{ mixBlendMode: 'screen' }}
+            />
+            <circle
+              cx={Math.round(prng() * 40 + 30)}
+              cy={Math.round(prng() * 40 + 30)}
+              r={Math.round(prng() * 12 + 8)}
+              fill={`url(#${gid}_rad1)`}
+              opacity="0.9"
+            />
+          </>
+        );
+      }
+
+      // Style 1: Modern Concentric Audio Discs & Rings
+      case 1: {
+        const cx = Math.round(prng() * 20 + 40);
+        const cy = Math.round(prng() * 20 + 40);
+        const r1 = Math.round(prng() * 10 + 38);
+        const r2 = Math.round(prng() * 8 + 24);
+        const r3 = Math.round(prng() * 6 + 12);
+        return (
+          <>
+            <circle
+              cx={cx}
+              cy={cy}
+              r={r1}
+              fill="none"
+              stroke={`url(#${gid}_grad1)`}
+              strokeWidth={Math.round(prng() * 6 + 6)}
+              opacity="0.85"
+            />
+            <circle
+              cx={cx}
+              cy={cy}
+              r={r2}
+              fill={`url(#${gid}_rad1)`}
+              opacity="0.85"
+            />
+            <circle
+              cx={cx}
+              cy={cy}
+              r={r3}
+              fill={`url(#${gid}_grad2)`}
+              opacity="0.95"
+            />
+            <circle
+              cx={100 - cx}
+              cy={100 - cy}
+              r={Math.round(prng() * 14 + 16)}
+              fill="none"
+              stroke={`url(#${gid}_grad2)`}
+              strokeWidth={prng() * 4 + 3}
+              strokeDasharray={`${Math.round(prng() * 40 + 40)} ${Math.round(prng() * 20 + 20)}`}
+              opacity="0.75"
+            />
+          </>
+        );
+      }
+
+      // Style 2: Sweeping Diagonal Bands & Sonic Ribbons
+      case 2: {
+        const angle = Math.round(prng() * 50 + 20);
+        const w1 = Math.round(prng() * 16 + 16);
+        const w2 = Math.round(prng() * 20 + 22);
+        const yOff = Math.round(prng() * 20 - 10);
+        return (
+          <g transform={`rotate(${angle} 50 50)`}>
+            <rect
+              x="-30"
+              y={20 + yOff}
+              width="160"
+              height={w1}
+              rx={w1 / 3}
+              fill={`url(#${gid}_grad1)`}
+              opacity="0.85"
+            />
+            <rect
+              x="-30"
+              y={46 + yOff}
+              width="160"
+              height={w2}
+              rx={w2 / 3}
+              fill={`url(#${gid}_grad2)`}
+              opacity="0.8"
+              style={{ mixBlendMode: 'screen' }}
+            />
+            <circle
+              cx={Math.round(prng() * 30 + 35)}
+              cy={yOff + 35}
+              r={Math.round(prng() * 14 + 10)}
+              fill={`url(#${gid}_rad1)`}
+              opacity="0.9"
+            />
+          </g>
+        );
+      }
+
+      // Style 3: Bauhaus Minimalist Shapes (Intersecting Orbs & Wedges)
+      case 3: {
+        const isLeft = prng() > 0.5;
+        const cornerX = isLeft ? 10 : 90;
+        const cornerY = prng() > 0.5 ? 10 : 90;
+        const radius = Math.round(prng() * 20 + 38);
+        return (
+          <>
+            <circle
+              cx={cornerX}
+              cy={cornerY}
+              r={radius}
+              fill={`url(#${gid}_rad1)`}
+              opacity="0.85"
+            />
+            <rect
+              x={isLeft ? 25 : 15}
+              y={25}
+              width={50}
+              height={50}
+              rx={Math.round(prng() * 16 + 6)}
+              fill={`url(#${gid}_grad1)`}
+              transform={`rotate(${Math.round(prng() * 45 + 15)} 50 50)`}
+              opacity="0.8"
+              style={{ mixBlendMode: 'screen' }}
+            />
+            <circle
+              cx={50}
+              cy={50}
+              r={Math.round(prng() * 12 + 14)}
+              fill={`url(#${gid}_grad2)`}
+              opacity="0.9"
+            />
+          </>
+        );
+      }
+
+      // Style 4: Harmonic Flow & Undulating Resonance
+      case 4:
+      default: {
+        const cp1 = Math.round(prng() * 30 + 10);
+        const cp2 = Math.round(prng() * 40 + 40);
+        const cp3 = Math.round(prng() * 30 + 60);
+        return (
+          <>
+            <path
+              d={`M -10,35 Q ${cp1},${cp2} 50,50 T 110,${cp3} L 110,110 L -10,110 Z`}
+              fill={`url(#${gid}_grad1)`}
+              opacity="0.85"
+            />
+            <path
+              d={`M -10,55 Q ${100 - cp1},${100 - cp2} 50,70 T 110,${100 - cp3} L 110,110 L -10,110 Z`}
+              fill={`url(#${gid}_grad2)`}
+              opacity="0.75"
+              style={{ mixBlendMode: 'screen' }}
+            />
+            <circle
+              cx={Math.round(prng() * 40 + 30)}
+              cy={Math.round(prng() * 20 + 20)}
+              r={Math.round(prng() * 14 + 14)}
+              fill={`url(#${gid}_rad1)`}
+              opacity="0.9"
+            />
+          </>
+        );
+      }
+    }
+  };
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 100 100"
+      style={{
+        width: size,
+        height: size,
+        borderRadius,
+        display: 'block',
+        flexShrink: 0,
+      }}
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <defs>
+        {/* Background Multi-stop Linear Gradient */}
+        <linearGradient id={`${gid}_bg`} x1={`${bgX1}%`} y1={`${bgY1}%`} x2={`${bgX2}%`} y2={`${bgY2}%`}>
+          <stop offset="0%" stopColor={c0} />
+          <stop offset="50%" stopColor={c1} />
+          <stop offset="100%" stopColor={c2} />
+        </linearGradient>
+
+        {/* Foreground Shape Gradient 1 */}
+        <linearGradient id={`${gid}_grad1`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor={c2} />
+          <stop offset="100%" stopColor={c3} />
+        </linearGradient>
+
+        {/* Foreground Shape Gradient 2 */}
+        <linearGradient id={`${gid}_grad2`} x1="100%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor={c4} />
+          <stop offset="100%" stopColor={c1} />
+        </linearGradient>
+
+        {/* Radiant Sphere Gradient */}
+        <radialGradient id={`${gid}_rad1`} cx="35%" cy="35%" r="65%">
+          <stop offset="0%" stopColor={c4} stopOpacity="0.95" />
+          <stop offset="60%" stopColor={c3} stopOpacity="0.8" />
+          <stop offset="100%" stopColor={c1} stopOpacity="0" />
+        </radialGradient>
+
+        {/* Ambient Top-Left Glass Lighting Sheen */}
+        <radialGradient id={`${gid}_sheen`} cx="20%" cy="15%" r="75%">
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.25" />
+          <stop offset="45%" stopColor="#ffffff" stopOpacity="0.06" />
+          <stop offset="100%" stopColor="#000000" stopOpacity="0.28" />
+        </radialGradient>
+      </defs>
+
+      {/* Base Canvas Gradient */}
+      <rect width="100" height="100" fill={`url(#${gid}_bg)`} />
+
+      {/* Layered Geometric Gradient Shapes */}
+      {renderShapes()}
+
+      {/* Glass Lighting Sheen Overlay */}
+      <rect width="100" height="100" fill={`url(#${gid}_sheen)`} style={{ mixBlendMode: 'overlay' }} />
+
+      {/* Crisp 1px Inner Highlight Border */}
+      <rect
+        x="0.5"
+        y="0.5"
+        width="99"
+        height="99"
+        fill="none"
+        stroke="rgba(255, 255, 255, 0.16)"
+        strokeWidth="1"
+        rx={rounded === 'full' ? 50 : rounded}
+      />
+    </svg>
+  );
+};
+
+/**
  * Generates or retrieves a persistent, user-specific browser fingerprint seed.
  * Combines browser details, timeZone, screen geometry, and a persistent salt
  * to ensure that text-generated folder thumbnails are uniquely generated for this user.
@@ -228,11 +542,8 @@ export const CoverArt: React.FC<CoverArtProps> = ({
   // Folders always prioritize text-generated thumbnails (never taken over by child album or track covers)
   const hasValidImage = isFolder ? false : (!!src && !loadFailed && src.trim() !== '' && src !== '—');
 
-  // If this is a folder (or explicitly funky), render funky text-generated thumbnail
+  // If this is a folder (or explicitly funky), render generative gradient shapes thumbnail (no flat colors, no static splots)
   if (isFolder || (isFunky && !hasValidImage)) {
-    const palette = getFunkyPalette(uniqueAvatarSeed);
-    const chosenVariant = variant && variant !== 'auto' ? variant : getFunkyVariant(uniqueAvatarSeed);
-
     return (
       <div
         className={`cover-art-wrapper funky-thumbnail ${className}`}
@@ -251,27 +562,10 @@ export const CoverArt: React.FC<CoverArtProps> = ({
           boxShadow: size >= 40 ? '0 4px 14px rgba(0, 0, 0, 0.5)' : '0 1px 4px rgba(0, 0, 0, 0.25)',
           border: '1px solid rgba(255, 255, 255, 0.12)',
           flexShrink: 0,
-          background: palette[0] || '#18181b',
           ...style,
         }}
       >
-        <Avatar
-          size={size}
-          name={uniqueAvatarSeed}
-          variant={chosenVariant}
-          colors={palette}
-          square={rounded !== 'full'}
-        />
-        {/* Subtle glass gloss sheen */}
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            background: 'linear-gradient(135deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0) 50%, rgba(0,0,0,0.3) 100%)',
-            pointerEvents: 'none',
-            borderRadius,
-          }}
-        />
+        <GenerativeCover seed={uniqueAvatarSeed} size={size} rounded={rounded} />
       </div>
     );
   }
