@@ -38,20 +38,54 @@ import {
 import {
   searchDeezerReleases,
   searchDeezerArtists,
+  searchDeezerTracks,
   getDeezerReleaseDetails,
+  getDeezerArtistDetails,
   lookupIsrc,
+  lookupFullTrackMetadata,
   getArtistSuggestedProjects,
   validateDeezerArl,
   resolveDeezerTrackId,
   getDecryptedTrackStream,
+  SYSTEM_RECENTLY_PLAYED_ID,
+  SYSTEM_RECENTLY_PLAYED_NAME,
+  fetchDeezerRecentlyPlayed,
+  type DeezerRecentlyPlayedTrack,
 } from './deezer';
 import { getArtistProfile } from './artistProfile';
-import {
-  parseTuneMyMusicText,
-  connectAndImportTuneMyMusic,
-} from './tunemymusic';
+import { deduplicateAlbumNode, syncAlbumTracklist } from './albumSync';
+import { planRecentlyPlayedMerge } from './recentlyPlayed';
+import { resolveShareLinks } from './shareResolve';
+
+export const SYSTEM_FOLDER_ID = 'system';
+export const SYSTEM_FOLDER_NAME = 'System';
 
 initDb();
+
+const RECENTLY_PLAYED_DEFAULT_COVER = 'https://e-cdns-images.dzcdn.net/images/common/favicon/favicon-32x32.png';
+
+/**
+ * System items (Recently Played, …) are root nodes rendered in a fixed strip at the top of the
+ * Library Drawer. Make sure they exist and stay at the root. (The old 'System' folder is gone —
+ * see migration 005.)
+ */
+function ensureSystemItems() {
+  const rp = db.query('SELECT id, parent_id, category FROM nodes WHERE id = ?').get(SYSTEM_RECENTLY_PLAYED_ID) as any;
+  if (!rp) {
+    createNode({
+      id: SYSTEM_RECENTLY_PLAYED_ID,
+      parent_id: null,
+      type: 'Folder',
+      name: SYSTEM_RECENTLY_PLAYED_NAME,
+      sort_order: -999,
+      cover_url: RECENTLY_PLAYED_DEFAULT_COVER,
+    });
+  } else if (rp.parent_id !== null || rp.category) {
+    updateNode(SYSTEM_RECENTLY_PLAYED_ID, { parent_id: null, category: null });
+  }
+}
+
+ensureSystemItems();
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001;
 
@@ -92,6 +126,7 @@ const server = Bun.serve({
     try {
       // 1. Full Library Tree
       if (path === '/api/tree' && method === 'GET') {
+        ensureSystemItems();
         const tree = getFullTree();
         return json(tree);
       }
@@ -108,6 +143,7 @@ const server = Bun.serve({
           name: body.name,
           sort_order: body.sort_order,
           cover_url: body.cover_url || '',
+          category: body.category || undefined,
         });
         return json(node, 201);
       }
@@ -117,6 +153,21 @@ const server = Bun.serve({
       if (nodeMatch && method === 'PATCH') {
         const id = decodeURIComponent(nodeMatch[1]);
         const body = await req.json();
+        // The system folders must remain in root library
+        if (id === SYSTEM_FOLDER_ID) {
+          if (body.parent_id !== undefined && body.parent_id !== null) {
+            return errorJson('System folder must remain in root library', 400);
+          }
+          if (body.name !== undefined && body.name !== SYSTEM_FOLDER_NAME) {
+            return errorJson('Cannot rename inremovable System folder', 400);
+          }
+        }
+        if (id === SYSTEM_RECENTLY_PLAYED_ID && body.parent_id !== undefined && body.parent_id !== null) {
+          return errorJson('Recently Played folder must remain in root library', 400);
+        }
+        if (id === SYSTEM_RECENTLY_PLAYED_ID && body.category) {
+          return errorJson('System items cannot be assigned a category', 400);
+        }
         updateNode(id, body);
         return json({ success: true });
       }
@@ -124,6 +175,12 @@ const server = Bun.serve({
       // 4. Delete Node: DELETE /api/nodes/:id
       if (nodeMatch && method === 'DELETE') {
         const id = decodeURIComponent(nodeMatch[1]);
+        if (id === SYSTEM_FOLDER_ID) {
+          return errorJson('Cannot delete inremovable System folder', 403);
+        }
+        if (id === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Cannot delete inremovable Recently Played system folder', 403);
+        }
         deleteNode(id);
         return json({ success: true });
       }
@@ -132,6 +189,9 @@ const server = Bun.serve({
       const nodeTracksMatch = path.match(/^\/api\/nodes\/([^/]+)\/tracks$/);
       if (nodeTracksMatch && method === 'POST') {
         const nodeId = decodeURIComponent(nodeTracksMatch[1]);
+        if (nodeId === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Cannot manually add tracks to Recently Played', 403);
+        }
         const body = await req.json();
         const track = createTrack({
           node_id: nodeId,
@@ -157,6 +217,10 @@ const server = Bun.serve({
       const trackMatch = path.match(/^\/api\/tracks\/(\d+)$/);
       if (trackMatch && method === 'PATCH') {
         const id = parseInt(trackMatch[1], 10);
+        const tr = getTrackById(id);
+        if (tr?.node_id === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Tracks in Recently Played cannot be modified', 403);
+        }
         const body = await req.json();
         updateTrack(id, body);
         return json({ success: true });
@@ -165,6 +229,10 @@ const server = Bun.serve({
       // 7. Delete Track: DELETE /api/tracks/:id
       if (trackMatch && method === 'DELETE') {
         const id = parseInt(trackMatch[1], 10);
+        const tr = getTrackById(id);
+        if (tr?.node_id === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Tracks in Recently Played cannot be deleted', 403);
+        }
         deleteTrack(id);
         return json({ success: true });
       }
@@ -175,7 +243,11 @@ const server = Bun.serve({
         if (!Array.isArray(body.ids)) {
           return errorJson('ids must be an array');
         }
-        deleteTracksBatch(body.ids);
+        const safeIds = body.ids.filter((id: number) => {
+          const tr = getTrackById(id);
+          return tr && tr.node_id !== SYSTEM_RECENTLY_PLAYED_ID;
+        });
+        deleteTracksBatch(safeIds);
         return json({ success: true });
       }
 
@@ -185,7 +257,14 @@ const server = Bun.serve({
         if (!Array.isArray(body.ids) || !body.targetNodeId) {
           return errorJson('Missing ids or targetNodeId');
         }
-        moveTracksBatch(body.ids, body.targetNodeId);
+        if (body.targetNodeId === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Cannot move tracks into Recently Played', 403);
+        }
+        const safeIds = body.ids.filter((id: number) => {
+          const tr = getTrackById(id);
+          return tr && tr.node_id !== SYSTEM_RECENTLY_PLAYED_ID;
+        });
+        moveTracksBatch(safeIds, body.targetNodeId);
         return json({ success: true });
       }
 
@@ -195,6 +274,9 @@ const server = Bun.serve({
         const { targetNodeId, trackIds, nodeIds, operation = 'copy' } = body;
         if (!targetNodeId) {
           return errorJson('Missing targetNodeId');
+        }
+        if (targetNodeId === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Cannot paste items into Recently Played', 403);
         }
         const result = pasteItems({
           targetNodeId,
@@ -211,6 +293,9 @@ const server = Bun.serve({
         const id = parseInt(enrichSingleMatch[1], 10);
         const tr = getTrackById(id);
         if (!tr) return errorJson('Track not found', 404);
+        if (tr.node_id === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Cannot modify tracks in Recently Played', 403);
+        }
 
         const isrc = await lookupIsrc(tr.artist, tr.title);
         if (isrc && isrc !== '—') {
@@ -218,6 +303,45 @@ const server = Bun.serve({
           return json({ success: true, id, isrc, updated: true });
         }
         return json({ success: true, id, isrc: tr.isrc || '—', updated: false });
+      }
+
+      // 9b-2. Fix All Metadata for Track: POST /api/tracks/:id/fix-metadata
+      const fixMetaMatch = path.match(/^\/api\/tracks\/(\d+)\/fix-metadata$/);
+      if (fixMetaMatch && method === 'POST') {
+        const id = parseInt(fixMetaMatch[1], 10);
+        const tr = getTrackById(id);
+        if (!tr) return errorJson('Track not found', 404);
+        if (tr.node_id === SYSTEM_RECENTLY_PLAYED_ID) {
+          return errorJson('Cannot modify tracks in Recently Played', 403);
+        }
+
+        const meta = await lookupFullTrackMetadata(tr.artist, tr.title, tr.album);
+        if (!meta) {
+          return json({ success: false, error: 'No catalog metadata found', id });
+        }
+
+        const updates: any = {};
+        if (meta.year && (!tr.year || tr.year === 0)) updates.year = meta.year;
+        if (meta.album && (!tr.album || tr.album === '—' || tr.album === 'Unassigned')) updates.album = meta.album;
+        if (meta.isrc && (!tr.isrc || tr.isrc === '—')) updates.isrc = meta.isrc;
+        if (meta.bpm && (!tr.bpm || tr.bpm === 0)) updates.bpm = meta.bpm;
+        if (meta.duration && (!tr.length || tr.length === 0)) updates.length = meta.duration;
+        if (meta.barcode && (!tr.barcode || tr.barcode === '—')) updates.barcode = meta.barcode;
+        if (meta.cover_url && (!tr.cover_url || tr.cover_url.trim() === '')) updates.cover_url = meta.cover_url;
+        if (meta.format && (!tr.format || tr.format === '—')) updates.format = meta.format;
+        if (meta.deezerId && (!tr.mbid || tr.mbid === '—')) updates.mbid = `deezer-${meta.deezerId}`;
+
+        if (Object.keys(updates).length > 0) {
+          updateTrack(id, updates);
+        }
+
+        const updatedTrack = getTrackById(id);
+        return json({
+          success: true,
+          id,
+          updatedFields: Object.keys(updates),
+          track: updatedTrack,
+        });
       }
 
       // 9c. Batch Enrich Missing ISRCs: POST /api/tracks/enrich-isrc
@@ -661,6 +785,46 @@ const server = Bun.serve({
         });
       }
 
+      // 10b. Discover Search: GET /api/discover/search?q=...
+      if (path === '/api/discover/search' && method === 'GET') {
+        const query = (url.searchParams.get('q') || '').trim();
+        if (!query) {
+          return json({ artists: [], albums: [], tracks: [] });
+        }
+        try {
+          const [artists, albums, tracks] = await Promise.all([
+            searchDeezerArtists(query).catch(err => {
+              console.warn('[Discover searchDeezerArtists error]', err);
+              return [];
+            }),
+            searchDeezerReleases(query).catch(err => {
+              console.warn('[Discover searchDeezerReleases error]', err);
+              return [];
+            }),
+            searchDeezerTracks(query).catch(err => {
+              console.warn('[Discover searchDeezerTracks error]', err);
+              return [];
+            }),
+          ]);
+          return json({ artists, albums, tracks });
+        } catch (err: any) {
+          console.warn('[Discover search error]', err);
+          return json({ artists: [], albums: [], tracks: [] });
+        }
+      }
+
+      // 10c. Discover Artist Details: GET /api/discover/artist/:id
+      const discoverArtistMatch = path.match(/^\/api\/discover\/artist\/(\d+)$/);
+      if (discoverArtistMatch && method === 'GET') {
+        const id = discoverArtistMatch[1];
+        try {
+          const details = await getDeezerArtistDetails(id);
+          return json(details);
+        } catch (err: any) {
+          return errorJson(err?.message || 'Failed to fetch artist details', 500);
+        }
+      }
+
       // 11. Deezer Search: GET /api/deezer/search?q=...
       if (path === '/api/deezer/search' && method === 'GET') {
         const query = url.searchParams.get('q') || '';
@@ -700,13 +864,151 @@ const server = Bun.serve({
         return json(result);
       }
 
-      // 12e. Deezer Track Resolve: GET /api/deezer/resolve?title=...&artist=...&isrc=...
+      // 12dd. Deezer Sync Recently Played: POST /api/deezer/sync-recently-played
+      if (path === '/api/deezer/sync-recently-played' && method === 'POST') {
+        const body = await req.json().catch(() => ({}));
+        let arl = body?.arl || url.searchParams.get('arl') || req.headers.get('x-deezer-arl') || '';
+        if (!arl) {
+          const auth = req.headers.get('authorization') || '';
+          if (auth.startsWith('Bearer ')) arl = auth.replace('Bearer ', '').trim();
+        }
+
+        if (!arl) {
+          return errorJson('Missing Deezer subscriber ARL cookie', 400);
+        }
+
+        try {
+          // 1. Ensure system Recently Played folder exists in root library FIRST
+          ensureSystemItems();
+
+          // 2. Fetch Deezer's current history window (newest first)
+          let tracks: DeezerRecentlyPlayedTrack[] = [];
+          const forceSync = Boolean(body?.force || url.searchParams.get('force') === 'true');
+          try {
+            tracks = await fetchDeezerRecentlyPlayed(arl, forceSync);
+          } catch (fetchErr: any) {
+            console.warn('[Sync Recently Played fetch error]', fetchErr?.message);
+            return json({
+              success: false,
+              count: 0,
+              error: fetchErr?.message || 'Failed to fetch recently played tracks from Deezer',
+            }, 400);
+          }
+
+          // 3. Append-only merge: prepend plays that are new since the last sync. Existing rows are
+          //    never deleted or replaced, and replays of the same track are kept as separate rows.
+          const existingRows = db.query(
+            'SELECT id, mbid, played_at, sort_order FROM tracks WHERE node_id = ? ORDER BY sort_order ASC, id ASC'
+          ).all(SYSTEM_RECENTLY_PLAYED_ID) as { id: number; mbid: string; played_at: number | null; sort_order: number }[];
+
+          const fetchedPlays = tracks.map(t => ({ ...t, key: `deezer-${t.deezerId}` }));
+          const plan = planRecentlyPlayedMerge(
+            fetchedPlays,
+            existingRows.map(r => ({ key: r.mbid, playedAt: r.played_at })),
+          );
+
+          if (plan.toInsert.length > 0 || plan.dropLegacyIndexes.length > 0) {
+            db.transaction(() => {
+              for (const idx of plan.dropLegacyIndexes) {
+                const row = existingRows[idx];
+                if (row) db.prepare('DELETE FROM tracks WHERE id = ?').run(row.id);
+              }
+              const keptRows = existingRows.filter((_, i) => !plan.dropLegacyIndexes.includes(i));
+              const minSort = keptRows.length > 0 ? keptRows[0]!.sort_order : 0;
+              const insertCount = plan.toInsert.length;
+              plan.toInsert.forEach((t, i) => {
+                const created = createTrack({
+                  node_id: SYSTEM_RECENTLY_PLAYED_ID,
+                  t: t.title,
+                  a: t.artist,
+                  al: t.album,
+                  y: t.year || 0,
+                  f: 'Digital Track',
+                  c: '—',
+                  bc: '—',
+                  mb: t.key,
+                  isrc: t.isrc || '—',
+                  len: t.length || 0,
+                  bpm: 0,
+                  key: '',
+                  // Newest play gets the lowest sort_order so the crate reads newest → oldest
+                  sort_order: minSort - insertCount + i,
+                  cover_url: t.coverUrl || '',
+                });
+                db.prepare('UPDATE tracks SET played_at = ? WHERE id = ?').run(t.playedAt ?? 0, created.id);
+              });
+            })();
+
+            if (tracks[0]?.coverUrl) {
+              updateNode(SYSTEM_RECENTLY_PLAYED_ID, { cover_url: tracks[0].coverUrl });
+            }
+          }
+
+          const totalRow = db.query('SELECT COUNT(*) AS n FROM tracks WHERE node_id = ?').get(SYSTEM_RECENTLY_PLAYED_ID) as { n: number };
+          const added = plan.toInsert.length - plan.dropLegacyIndexes.length;
+          console.log(`[Sync Recently Played] fetched ${tracks.length}, inserted ${plan.toInsert.length}, replaced ${plan.dropLegacyIndexes.length} legacy rows, total ${totalRow.n}`);
+
+          return json({
+            success: true,
+            count: Math.max(0, added),
+            total: totalRow.n,
+            message: tracks.length === 0
+              ? 'No recently played tracks found on Deezer account'
+              : added <= 0
+                ? 'Recently played is up to date (no new plays)'
+                : undefined,
+            nodeId: SYSTEM_RECENTLY_PLAYED_ID,
+            tree: getFullTree(),
+          });
+        } catch (err: any) {
+          console.warn('[Sync Recently Played error]', err?.message);
+          return errorJson(err?.message || 'Failed to sync Deezer recently played tracks', 500);
+        }
+      }
+
+      // 12e. Deezer Track Resolve: GET /api/deezer/resolve?title=...&artist=...&isrc=...&trackId=...
       if (path === '/api/deezer/resolve' && method === 'GET') {
         const title = url.searchParams.get('title') || '';
         const artist = url.searchParams.get('artist') || '';
         const isrc = url.searchParams.get('isrc') || '';
+        const trackDbId = url.searchParams.get('trackId') || '';
         const trackId = await resolveDeezerTrackId(title, artist, isrc);
+
+        // Persist resolved Deezer track ID to database track record if trackDbId was provided
+        if (trackId && trackDbId) {
+          try {
+            updateTrack(Number(trackDbId), { mbid: `deezer-${trackId}` });
+          } catch (dbErr: any) {
+            console.warn(`[Resolve DB persist error]`, dbErr?.message);
+          }
+        }
+
         return json({ trackId });
+      }
+
+      // 12ee. Share Direct Links Resolution: GET /api/share/resolve?type=...&title=...&artist=...&album=...&isrc=...&mb=...
+      if (path === '/api/share/resolve' && method === 'GET') {
+        const type = (url.searchParams.get('type') || 'track') as 'track' | 'album' | 'artist';
+        const title = url.searchParams.get('title') || '';
+        const artist = url.searchParams.get('artist') || '';
+        const album = url.searchParams.get('album') || '';
+        const isrc = url.searchParams.get('isrc') || '';
+        const mb = url.searchParams.get('mb') || '';
+
+        if (!title.trim()) {
+          return json({ success: false, error: 'Missing title' }, 400);
+        }
+
+        const links = await resolveShareLinks({
+          type,
+          title,
+          artist,
+          album,
+          isrc,
+          mb,
+        });
+
+        return json({ success: true, links });
       }
 
       // 12f. Deezer Decrypted Audio Stream: GET /api/deezer/stream/:id (or /api/deezer/stream/resolve)
@@ -730,13 +1032,17 @@ const server = Bun.serve({
           rawId = String(resolved);
         }
 
-        console.log(`[Stream Req] rawId=${rawId}, hasArl=${Boolean(arl)}, range=${req.headers.get('range') || 'none'}`);
+        const range = req.headers.get('range');
+        const isNonZeroRange = range && !range.startsWith('bytes=0-');
+        console.log(`[Stream Req] rawId=${rawId}, hasArl=${Boolean(arl)}, range=${range || 'none'}`);
+
         try {
           const trackId = rawId.replace(/^deezer-/, '');
           const t0 = Date.now();
-          const { buffer, mime } = await getDecryptedTrackStream(trackId, arl);
-          const total = buffer.length;
-          console.log(`[Stream Success] ID #${trackId} in ${Date.now() - t0}ms, size: ${total} bytes, mime: ${mime}`);
+          const audioResult = await getDecryptedTrackStream(trackId, arl, { preferBuffer: Boolean(isNonZeroRange) });
+          const total = audioResult.total || (audioResult.buffer ? audioResult.buffer.length : 0);
+          const mime = audioResult.mime;
+          console.log(`[Stream Ready] ID #${trackId} in ${Date.now() - t0}ms, mode: ${audioResult.stream ? 'LIVE_STREAM' : 'BUFFER'}, size: ${total} bytes, mime: ${mime}`);
 
           if (method === 'HEAD') {
             return new Response(null, {
@@ -746,51 +1052,104 @@ const server = Bun.serve({
                 'Content-Length': String(total),
                 'Content-Type': mime,
                 'Access-Control-Allow-Origin': '*',
+                'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
               },
             });
           }
 
-          // HTTP Range request support for seeking/scrubbing
-          const range = req.headers.get('range');
-          if (range) {
-            const parts = range.replace(/bytes=/, '').split('-');
-            const start = parseInt(parts[0], 10);
-            const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
-            if (start >= total || end >= total) {
-              return new Response(null, {
-                status: 416,
+          // Case A: Full in-memory Buffer available (instant seeking support)
+          if (audioResult.buffer) {
+            const buffer = audioResult.buffer;
+            if (range) {
+              const parts = range.replace(/bytes=/, '').split('-');
+              const start = parseInt(parts[0], 10);
+              const end = parts[1] ? parseInt(parts[1], 10) : total - 1;
+              if (start >= total || end >= total) {
+                return new Response(null, {
+                  status: 416,
+                  headers: {
+                    'Content-Range': `bytes */${total}`,
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+                  },
+                });
+              }
+              const chunk = buffer.subarray(start, end + 1);
+              return new Response(chunk, {
+                status: 206,
                 headers: {
-                  'Content-Range': `bytes */${total}`,
+                  'Content-Range': `bytes ${start}-${end}/${total}`,
+                  'Accept-Ranges': 'bytes',
+                  'Content-Length': String(chunk.length),
+                  'Content-Type': mime,
                   'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
                 },
               });
             }
-            const chunk = buffer.subarray(start, end + 1);
-            return new Response(chunk, {
-              status: 206,
+
+            return new Response(buffer, {
+              status: 200,
               headers: {
-                'Content-Range': `bytes ${start}-${end}/${total}`,
                 'Accept-Ranges': 'bytes',
-                'Content-Length': String(chunk.length),
+                'Content-Length': String(total),
                 'Content-Type': mime,
                 'Access-Control-Allow-Origin': '*',
+                'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
               },
             });
           }
 
-          return new Response(buffer, {
-            status: 200,
-            headers: {
-              'Accept-Ranges': 'bytes',
-              'Content-Length': String(total),
-              'Content-Type': mime,
-              'Access-Control-Allow-Origin': '*',
-            },
-          });
+          // Case B: Ultra-fast live stream (sub-second cold start)
+          if (audioResult.stream) {
+            if (range && range.startsWith('bytes=0-')) {
+              return new Response(audioResult.stream, {
+                status: 206,
+                headers: {
+                  'Content-Range': `bytes 0-${total - 1}/${total}`,
+                  'Accept-Ranges': 'bytes',
+                  'Content-Length': String(total),
+                  'Content-Type': mime,
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+                },
+              });
+            }
+
+            return new Response(audioResult.stream, {
+              status: 200,
+              headers: {
+                'Accept-Ranges': 'bytes',
+                'Content-Length': String(total),
+                'Content-Type': mime,
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+              },
+            });
+          }
+
+          return errorJson('Failed to obtain audio stream', 500);
         } catch (err: any) {
           console.warn('[Deezer audio stream error]', err?.message);
           return errorJson(err?.message || 'Failed to stream audio', 500);
         }
+      }
+
+      // 12g. Deezer Track Pre-warm: GET /api/deezer/prewarm/:id
+      const deezerPrewarmMatch = path.match(/^\/api\/deezer\/prewarm\/(resolve|\d+|deezer-\d+)$/);
+      if (deezerPrewarmMatch && method === 'GET') {
+        let rawId = deezerPrewarmMatch[1];
+        let arl = url.searchParams.get('arl') || req.headers.get('x-deezer-arl') || '';
+        if (!arl) {
+          const authHeader = req.headers.get('authorization') || '';
+          if (authHeader.startsWith('Bearer ')) arl = authHeader.replace('Bearer ', '').trim();
+        }
+        const trackId = rawId.replace(/^deezer-/, '');
+        // Buffer track in background non-blocking
+        getDecryptedTrackStream(trackId, arl, { background: true }).catch(err => {
+          console.warn(`[Deezer Pre-warm ID #${trackId} error]`, err?.message);
+        });
+        return json({ success: true, prewarming: trackId });
       }
 
       // 13. Unified Universal Import: POST /api/releases/import
@@ -817,7 +1176,7 @@ const server = Bun.serve({
           tracksToInsert = rel.tracks.map((t, idx) => ({
             ...t,
             cover_url: t.cover_url || releaseCover,
-            sort_order: idx,
+            sort_order: idx + 1,
           }));
         } else if (source === 'deezer') {
           const rel = await getDeezerReleaseDetails(releaseId);
@@ -826,7 +1185,7 @@ const server = Bun.serve({
           tracksToInsert = rel.tracks.map((t, idx) => ({
             ...t,
             cover_url: t.cover_url || releaseCover,
-            sort_order: idx,
+            sort_order: idx + 1,
           }));
         } else if (source === 'musicbrainz') {
           const rel = await getMusicBrainzReleaseDetails(releaseId);
@@ -835,7 +1194,7 @@ const server = Bun.serve({
           tracksToInsert = rel.tracks.map((t, idx) => ({
             ...t,
             cover_url: t.cover_url || releaseCover,
-            sort_order: idx,
+            sort_order: idx + 1,
           }));
         } else {
           return errorJson(`Unknown source: ${source}`);
@@ -988,7 +1347,7 @@ const server = Bun.serve({
             len: tr.length,
             bpm: tr.bpm,
             key: tr.key,
-            sort_order: i,
+            sort_order: i + 1,
           });
         }
 
@@ -1065,7 +1424,7 @@ const server = Bun.serve({
             len: tr.length,
             bpm: tr.bpm,
             key: tr.key,
-            sort_order: i,
+            sort_order: i + 1,
           });
         }
 
@@ -1089,36 +1448,23 @@ const server = Bun.serve({
         return json({ success: true, tree: getFullTree() });
       }
 
-      // 14b. Tune My Music Parse: POST /api/import/tunemymusic/parse
-      if (path === '/api/import/tunemymusic/parse' && method === 'POST') {
-        const body = await req.json();
-        const text = (body.text || '').trim();
-        console.log(`[API Server] POST /api/import/tunemymusic/parse - ${text.length} chars received`);
-        const tracks = parseTuneMyMusicText(text);
-        console.log(`[API Server] Parsed ${tracks.length} items from CSV`);
-        return json({ success: true, tracks, total: tracks.length });
-      }
-
-      // 14c. Tune My Music Connect & Import: POST /api/import/tunemymusic
-      if (path === '/api/import/tunemymusic' && method === 'POST') {
-        const body = await req.json();
-        let tracks = body.tracks;
-        if (!tracks || !Array.isArray(tracks) || tracks.length === 0) {
-          if (body.text) {
-            tracks = parseTuneMyMusicText(body.text);
+      // 14d. Clean Metadata API: POST /api/library/clean-metadata
+      if (path === '/api/library/clean-metadata' && method === 'POST') {
+        try {
+          const body = await req.json().catch(() => ({}));
+          const targetNodeId = body.nodeId;
+          if (targetNodeId) {
+            db.prepare('UPDATE nodes SET cover_url = "" WHERE id = ?').run(targetNodeId);
+            db.prepare('UPDATE tracks SET cover_url = "", mbid = CASE WHEN mbid LIKE "deezer-%" THEN "" ELSE mbid END WHERE node_id = ?').run(targetNodeId);
+          } else {
+            db.exec('UPDATE nodes SET cover_url = "" WHERE type = "Playlist";');
+            db.exec('UPDATE tracks SET cover_url = "" WHERE cover_url LIKE "%dzcdn.net%";');
+            db.exec('UPDATE tracks SET mbid = "" WHERE mbid LIKE "deezer-%";');
           }
+          return json({ success: true, tree: getFullTree() });
+        } catch (err: any) {
+          return errorJson(err?.message || 'Failed to clean metadata', 500);
         }
-        if (!tracks || tracks.length === 0) {
-          console.warn('[API Server] POST /api/import/tunemymusic - No valid tracks found');
-          return errorJson('No valid tracks found to import');
-        }
-
-        console.log(`[API Server] POST /api/import/tunemymusic - Processing ${tracks.length} items for targetNodeId: ${body.targetNodeId || 'root'}`);
-        const result = await connectAndImportTuneMyMusic(tracks, {
-          targetNodeId: body.targetNodeId || null,
-        });
-        console.log(`[API Server] Import response: ${result.importedTracks} tracks saved across ${result.artistsCount} artists.`);
-        return json(result);
       }
 
       // 14d. Settings & Status Tracking API
@@ -1211,6 +1557,32 @@ const server = Bun.serve({
         const updatedArray = cleanLegacyKeys(Array.from(currentKeys));
         setSetting('completed_album_keys', JSON.stringify(updatedArray));
         return json({ success: true, completedAlbumKeys: updatedArray });
+      }
+
+      // 14b. Album Deduplication: POST /api/albums/:id/deduplicate
+      const albumDedupMatch = path.match(/^\/api\/albums\/([^\/]+)\/deduplicate$/);
+      if (albumDedupMatch && method === 'POST') {
+        const id = albumDedupMatch[1];
+        try {
+          const result = deduplicateAlbumNode(id);
+          return json({ success: true, ...result });
+        } catch (err: any) {
+          console.warn('[deduplicateAlbumNode error]', err);
+          return errorJson(err?.message || 'Failed to deduplicate album', 500);
+        }
+      }
+
+      // 14c. Album Tracklist Sync: POST /api/albums/:id/sync-tracklist
+      const albumSyncMatch = path.match(/^\/api\/albums\/([^\/]+)\/sync-tracklist$/);
+      if (albumSyncMatch && method === 'POST') {
+        const id = albumSyncMatch[1];
+        try {
+          const result = await syncAlbumTracklist(id);
+          return json(result);
+        } catch (err: any) {
+          console.warn('[syncAlbumTracklist error]', err);
+          return errorJson(err?.message || 'Failed to sync album tracklist', 500);
+        }
       }
 
       // If path is under /api/, never return HTML

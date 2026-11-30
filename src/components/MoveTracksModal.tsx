@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { LibraryNode } from '../types';
+import { SYSTEM_RECENTLY_PLAYED_ID } from '../types';
 import { moveTracksBatch } from '../api';
 import { FolderPickerDropdown } from './FolderPickerDropdown';
 import { FolderInput } from 'lucide-react';
@@ -25,9 +26,15 @@ export const MoveTracksModal: React.FC<Props> = ({
 
   if (!isOpen || selectedTrackIds.length === 0) return null;
 
+  const filteredNodes = allTreeNodes.filter(n => n.id !== SYSTEM_RECENTLY_PLAYED_ID);
+
   const handleMove = async () => {
     if (!targetNodeId) {
       setError('Please choose a destination folder');
+      return;
+    }
+    if (targetNodeId === SYSTEM_RECENTLY_PLAYED_ID) {
+      setError('Cannot move tracks into the Recently Played system folder');
       return;
     }
     setMoving(true);
@@ -64,7 +71,7 @@ export const MoveTracksModal: React.FC<Props> = ({
           <FolderPickerDropdown
             selectedFolderId={targetNodeId}
             onSelectFolder={setTargetNodeId}
-            allTreeNodes={allTreeNodes}
+            allTreeNodes={filteredNodes}
             allowRoot={false}
             placeholder="Select destination folder..."
           />

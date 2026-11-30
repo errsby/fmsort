@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Track, LibraryNode, ClipboardState } from '../types';
+import { SYSTEM_RECENTLY_PLAYED_ID, SYSTEM_FOLDER_ID } from '../types';
 import { CoverArt } from './CoverArt';
 import {
   Folder,
@@ -29,7 +30,12 @@ import {
   SlidersHorizontal,
   ShieldCheck,
   Play,
+  Compass,
+  Share2,
+  Clock,
+  FolderTree,
 } from 'lucide-react';
+import type { ShareTarget } from './ShareModal';
 
 export type ContextTarget =
   | { type: 'track'; track: Track; isMulti?: boolean; count?: number; selectedTracks?: Track[] }
@@ -59,6 +65,7 @@ interface Props {
   // Node actions
   onSelectNode?: (node: LibraryNode) => void;
   onOpenInNewWorkspace?: (node: LibraryNode) => void;
+  onSaveDiscoverToLibrary?: (node?: LibraryNode) => void;
   onImportArtistDiscography?: (nodes: LibraryNode[]) => void;
   onAddMusicToNode?: (node: LibraryNode) => void;
   onAddTrackToNode?: (node: LibraryNode) => void;
@@ -66,6 +73,10 @@ interface Props {
   onEditNode?: (node: LibraryNode) => void;
   onDeleteNode?: (node: LibraryNode) => void;
   onBatchDeleteNodes?: (nodes: LibraryNode[]) => void;
+  onSetNodeCategory?: (node: LibraryNode, category: string | null) => void;
+  onBatchSetNodeCategory?: (nodes: LibraryNode[], category: string | null) => void;
+  availableCategories?: string[];
+  onSyncDeezerRecentlyPlayed?: () => void;
   onRefreshArtwork?: (node: LibraryNode) => void;
   onBatchRefreshArtwork?: (nodes: LibraryNode[]) => void;
   onResolveNodeIsrcs?: (node: LibraryNode) => void;
@@ -88,13 +99,22 @@ interface Props {
     specificNodes?: LibraryNode[]
   ) => void;
   onPasteItems?: (targetNodeId?: string) => void;
-  // Status Tracking & Folder Completion actions
+  // Status Tracking & Completion actions
   statusEnabled?: boolean;
   isAlbumCompleted?: (artist?: string, album?: string) => boolean;
   onToggleAlbumCompleted?: (artist?: string, album?: string, completed?: boolean) => void;
   onBatchToggleAlbumsCompleted?: (albums: { artist?: string; album: string }[], completed: boolean) => void;
+  isItemCompleted?: (item: Track | LibraryNode) => boolean;
+  onToggleItemCompleted?: (item: Track | LibraryNode, completed?: boolean) => void;
+  onBatchToggleItemsCompleted?: (items: (Track | LibraryNode)[], completed: boolean) => void;
   isFolderCompletionEnabled?: (folderId: string) => boolean;
   onToggleFolderCompletion?: (folderId: string) => void;
+  resolveCoverArt?: (item: Track | LibraryNode) => string | null | undefined;
+  onShareItem?: (target: ShareTarget) => void;
+  activeNodeId?: string | null;
+  activeNode?: LibraryNode | null;
+  onSyncAlbumTracklist?: (albumNodeId: string) => void;
+  onDeduplicateAlbum?: (albumNodeId: string) => void;
 }
 
 export const ContextMenu: React.FC<Props> = ({
@@ -110,6 +130,7 @@ export const ContextMenu: React.FC<Props> = ({
   onBatchDeleteTracks,
   onSelectNode,
   onOpenInNewWorkspace,
+  onSaveDiscoverToLibrary,
   onImportArtistDiscography,
   onAddMusicToNode,
   onAddTrackToNode,
@@ -117,6 +138,10 @@ export const ContextMenu: React.FC<Props> = ({
   onEditNode,
   onDeleteNode,
   onBatchDeleteNodes,
+  onSetNodeCategory,
+  onBatchSetNodeCategory,
+  availableCategories,
+  onSyncDeezerRecentlyPlayed,
   onRefreshArtwork,
   onBatchRefreshArtwork,
   onResolveNodeIsrcs,
@@ -135,8 +160,17 @@ export const ContextMenu: React.FC<Props> = ({
   isAlbumCompleted,
   onToggleAlbumCompleted,
   onBatchToggleAlbumsCompleted,
+  isItemCompleted,
+  onToggleItemCompleted,
+  onBatchToggleItemsCompleted,
   isFolderCompletionEnabled,
   onToggleFolderCompletion,
+  resolveCoverArt,
+  onShareItem,
+  activeNodeId,
+  activeNode,
+  onSyncAlbumTracklist,
+  onDeduplicateAlbum,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -219,7 +253,11 @@ export const ContextMenu: React.FC<Props> = ({
       }
     };
 
-    const handleScroll = () => {
+    const handleScroll = (e: Event) => {
+      // Prevent scrolling inside submenus or menu containers from closing the context menu
+      if (menuRef.current && (e.target instanceof Node) && menuRef.current.contains(e.target)) {
+        return;
+      }
       onClose();
     };
 
@@ -256,8 +294,13 @@ export const ContextMenu: React.FC<Props> = ({
 
       // Batch Track Selection
       if (isMulti && count && count > 1) {
+        const isDiscoverBatch = Boolean(selectedTracks?.some(t => t.node_id?.startsWith('discover:') || t.id < 0));
+        const isRecentlyPlayedBatch = Boolean(
+          selectedTracks?.some(t => t.node_id === SYSTEM_RECENTLY_PLAYED_ID) ||
+          activeNodeId === SYSTEM_RECENTLY_PLAYED_ID
+        );
         const albumMap = new Map<string, { artist?: string; album: string }>();
-        if (selectedTracks) {
+        if (selectedTracks && !isDiscoverBatch) {
           selectedTracks.forEach(t => {
             if (t.al) {
               const key = `${(t.a || '').toLowerCase()}:::${t.al.toLowerCase()}`;
@@ -277,26 +320,32 @@ export const ContextMenu: React.FC<Props> = ({
               </div>
               <div className="ctx-header-meta">
                 <div className="ctx-header-title">{count} Tracks Selected</div>
-                <div className="ctx-header-sub">Batch Track Operations</div>
+                <div className="ctx-header-sub">
+                  {isRecentlyPlayedBatch ? 'Recently Played (Read-Only)' : 'Batch Track Operations'}
+                </div>
               </div>
             </div>
 
             <div className="ctx-divider" />
 
             {/* Batch Status Toggle for Tracks */}
-            {distinctAlbums.length > 0 && (
+            {!isDiscoverBatch && !isRecentlyPlayedBatch && (
               <>
                 <button
                   type="button"
                   className="ctx-item"
                   onClick={() => {
                     onClose();
-                    onBatchToggleAlbumsCompleted?.(distinctAlbums, true);
+                    if (onBatchToggleItemsCompleted && selectedTracks) {
+                      onBatchToggleItemsCompleted(selectedTracks, true);
+                    } else if (distinctAlbums.length > 0) {
+                      onBatchToggleAlbumsCompleted?.(distinctAlbums, true);
+                    }
                   }}
                 >
                   <CheckCircle2 size={14} style={{ color: '#22c55e' }} />
                   <span className="ctx-item-label" style={{ fontWeight: 500 }}>
-                    Mark {distinctAlbums.length} Album{distinctAlbums.length > 1 ? 's' : ''} as Completed
+                    Mark {count} Track{count > 1 ? 's' : ''} as Completed
                   </span>
                   <span className="ctx-item-shortcut">C</span>
                 </button>
@@ -306,12 +355,16 @@ export const ContextMenu: React.FC<Props> = ({
                   className="ctx-item"
                   onClick={() => {
                     onClose();
-                    onBatchToggleAlbumsCompleted?.(distinctAlbums, false);
+                    if (onBatchToggleItemsCompleted && selectedTracks) {
+                      onBatchToggleItemsCompleted(selectedTracks, false);
+                    } else if (distinctAlbums.length > 0) {
+                      onBatchToggleAlbumsCompleted?.(distinctAlbums, false);
+                    }
                   }}
                 >
                   <RotateCcw size={14} style={{ color: '#f59e0b' }} />
                   <span className="ctx-item-label">
-                    Mark {distinctAlbums.length} Album{distinctAlbums.length > 1 ? 's' : ''} as Incomplete
+                    Mark {count} Track{count > 1 ? 's' : ''} as Incomplete
                   </span>
                 </button>
 
@@ -319,18 +372,20 @@ export const ContextMenu: React.FC<Props> = ({
               </>
             )}
 
-            <button
-              type="button"
-              className="ctx-item"
-              onClick={() => {
-                onClose();
-                onMoveTracks?.([]);
-              }}
-            >
-              <FolderInput size={14} />
-              <span className="ctx-item-label">Move Selected Tracks...</span>
-              <span className="ctx-item-shortcut">M</span>
-            </button>
+            {!isDiscoverBatch && !isRecentlyPlayedBatch && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onMoveTracks?.([]);
+                }}
+              >
+                <FolderInput size={14} />
+                <span className="ctx-item-label">Move Selected Tracks...</span>
+                <span className="ctx-item-shortcut">M</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -345,20 +400,22 @@ export const ContextMenu: React.FC<Props> = ({
               <span className="ctx-item-shortcut">⌘C</span>
             </button>
 
-            <button
-              type="button"
-              className="ctx-item"
-              onClick={() => {
-                onClose();
-                onCopyItems?.('cut', selectedTracks);
-              }}
-            >
-              <Scissors size={14} />
-              <span className="ctx-item-label">Cut {count} Tracks</span>
-              <span className="ctx-item-shortcut">⌘X</span>
-            </button>
+            {!isDiscoverBatch && !isRecentlyPlayedBatch && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onCopyItems?.('cut', selectedTracks);
+                }}
+              >
+                <Scissors size={14} />
+                <span className="ctx-item-label">Cut {count} Tracks</span>
+                <span className="ctx-item-shortcut">⌘X</span>
+              </button>
+            )}
 
-            {clipboard && (
+            {!isDiscoverBatch && !isRecentlyPlayedBatch && clipboard && (
               <button
                 type="button"
                 className="ctx-item"
@@ -373,103 +430,146 @@ export const ContextMenu: React.FC<Props> = ({
               </button>
             )}
 
-            {/* Advanced Batch Tools */}
-            <div
-              className="ctx-item ctx-submenu-trigger"
-              onMouseEnter={() => setSubmenuOpen('advanced')}
-              onMouseLeave={() => setSubmenuOpen(null)}
-            >
-              <SlidersHorizontal size={14} style={{ color: '#a78bfa' }} />
-              <span className="ctx-item-label">Advanced Tools</span>
-              <ChevronRight size={13} style={{ color: 'var(--mu)', marginLeft: 'auto' }} />
-
-              {submenuOpen === 'advanced' && (
-                <div className="ctx-submenu">
-                  <button
-                    type="button"
-                    className="ctx-item"
-                    onClick={e => {
-                      e.stopPropagation();
-                      onClose();
-                      onBatchResolveIsrc?.([]);
-                    }}
-                  >
-                    <Sparkles size={14} style={{ color: '#60a5fa' }} />
-                    <span className="ctx-item-label">Resolve Missing ISRCs</span>
-                    <span className="ctx-item-shortcut">R</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
             <div className="ctx-divider" />
 
-            <button
-              type="button"
-              className="ctx-item danger"
-              onClick={() => {
-                onClose();
-                onBatchDeleteTracks?.([]);
-              }}
-            >
-              <Trash2 size={14} />
-              <span className="ctx-item-label">Delete {count} Tracks</span>
-              <span className="ctx-item-shortcut">⌫</span>
-            </button>
+            {!isDiscoverBatch && !isRecentlyPlayedBatch && (
+              <>
+                {/* Advanced Batch Tools */}
+                <div
+                  className="ctx-item ctx-submenu-trigger"
+                  onMouseEnter={() => setSubmenuOpen('advanced')}
+                  onMouseLeave={() => setSubmenuOpen(null)}
+                >
+                  <SlidersHorizontal size={14} style={{ color: '#a78bfa' }} />
+                  <span className="ctx-item-label">Advanced Tools</span>
+                  <ChevronRight size={13} style={{ color: 'var(--mu)', marginLeft: 'auto' }} />
+
+                  {submenuOpen === 'advanced' && (
+                    <div className="ctx-submenu">
+                      <button
+                        type="button"
+                        className="ctx-item"
+                        onClick={e => {
+                          e.stopPropagation();
+                          onClose();
+                          onBatchResolveIsrc?.([]);
+                        }}
+                      >
+                        <Sparkles size={14} style={{ color: '#60a5fa' }} />
+                        <span className="ctx-item-label">Resolve Missing ISRCs</span>
+                        <span className="ctx-item-shortcut">R</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="ctx-divider" />
+
+                <button
+                  type="button"
+                  className="ctx-item danger"
+                  onClick={() => {
+                    onClose();
+                    onBatchDeleteTracks?.([]);
+                  }}
+                >
+                  <Trash2 size={14} />
+                  <span className="ctx-item-label">Delete {count} Tracks</span>
+                  <span className="ctx-item-shortcut">⌫</span>
+                </button>
+              </>
+            )}
           </>
         );
       }
 
       // Single Track
+      const isDiscoverTrack = Boolean(track.node_id?.startsWith('discover:') || track.id < 0);
+      const isRecentlyPlayedTrack = track.node_id === SYSTEM_RECENTLY_PLAYED_ID || activeNodeId === SYSTEM_RECENTLY_PLAYED_ID;
+
       return (
         <>
-          <div className="ctx-header">
-            <CoverArt
-              id={track.id}
-              src={track.cover_url}
-              alt={track.t}
-              size={32}
-              type="album"
-              seed={track.al || track.t || track.a}
-              rounded={4}
-            />
-            <div className="ctx-header-meta">
-              <div className="ctx-header-title">{track.t}</div>
-              <div className="ctx-header-sub">{track.a} {track.al ? `· ${track.al}` : ''}</div>
-            </div>
-          </div>
+          {(() => {
+            const resolvedCover = track.cover_url || resolveCoverArt?.(track) || null;
+            const isCompleted = isItemCompleted
+              ? isItemCompleted(track)
+              : (track.al ? isAlbumCompleted?.(track.a, track.al) : false) || false;
 
-          <div className="ctx-divider" />
+            return (
+              <>
+                <div className="ctx-header">
+                  <CoverArt
+                    id={track.id}
+                    src={resolvedCover}
+                    alt={track.t}
+                    size={32}
+                    type="album"
+                    seed={track.al || track.t || track.a}
+                    rounded={4}
+                  />
+                  <div className="ctx-header-meta">
+                    <div className="ctx-header-title">{track.t}</div>
+                    <div className="ctx-header-sub">{track.a} {track.al ? `· ${track.al}` : ''}</div>
+                  </div>
+                </div>
 
-          {/* Status Completion Toggle */}
-          {track.al && (
-            <>
-              {(() => {
-                const isCompleted = isAlbumCompleted?.(track.a, track.al) || false;
-                return (
+                <div className="ctx-divider" />
+
+                {/* Track Completion Toggle */}
+                {!isDiscoverTrack && (
+                  <>
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={() => {
+                        onClose();
+                        if (onToggleItemCompleted) {
+                          onToggleItemCompleted(track, !isCompleted);
+                        } else if (track.al) {
+                          onToggleAlbumCompleted?.(track.a, track.al, !isCompleted);
+                        }
+                      }}
+                    >
+                      {isCompleted ? (
+                        <RotateCcw size={14} style={{ color: '#f59e0b' }} />
+                      ) : (
+                        <CheckCircle2 size={14} style={{ color: '#22c55e' }} />
+                      )}
+                      <span className="ctx-item-label" style={{ fontWeight: 500 }}>
+                        {isCompleted ? `Mark Incomplete` : `Mark Completed`}
+                      </span>
+                      <span className="ctx-item-shortcut">C</span>
+                    </button>
+                    <div className="ctx-divider" />
+                  </>
+                )}
+
+                {/* Share Track to Platforms */}
+                {onShareItem && (
                   <button
                     type="button"
                     className="ctx-item"
                     onClick={() => {
                       onClose();
-                      onToggleAlbumCompleted?.(track.a, track.al, !isCompleted);
+                      onShareItem({
+                        type: 'track',
+                        title: track.t,
+                        artist: track.a,
+                        album: track.al,
+                        isrc: track.isrc,
+                        mb: track.mb,
+                        cover_url: resolvedCover || undefined,
+                        year: track.y,
+                      });
                     }}
                   >
-                    {isCompleted ? (
-                      <RotateCcw size={14} style={{ color: '#f59e0b' }} />
-                    ) : (
-                      <CheckCircle2 size={14} style={{ color: '#22c55e' }} />
-                    )}
-                    <span className="ctx-item-label" style={{ fontWeight: 500 }}>
-                      {isCompleted ? `Mark Album Incomplete` : `Mark Album Completed`}
-                    </span>
-                    <span className="ctx-item-shortcut">C</span>
+                    <Share2 size={14} />
+                    <span className="ctx-item-label">Share Track...</span>
                   </button>
-                );
-              })()}
-              <div className="ctx-divider" />
-            </>
-          )}
+                )}
+              </>
+            );
+          })()}
 
           {/* Primary Track Actions */}
           {isDlinked && (
@@ -487,31 +587,37 @@ export const ContextMenu: React.FC<Props> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              onClose();
-              onInspectTrack?.(track);
-            }}
-          >
-            <FileText size={14} />
-            <span className="ctx-item-label">Inspect &amp; Edit Metadata</span>
-            <span className="ctx-item-shortcut">Enter</span>
-          </button>
+          {!isDiscoverTrack && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onInspectTrack?.(track);
+              }}
+            >
+              <FileText size={14} />
+              <span className="ctx-item-label">
+                {isRecentlyPlayedTrack ? 'Inspect Metadata (Read-Only)' : 'Inspect & Edit Metadata'}
+              </span>
+              <span className="ctx-item-shortcut">Enter</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              onClose();
-              onMoveTracks?.([track.id]);
-            }}
-          >
-            <FolderInput size={14} />
-            <span className="ctx-item-label">Move Track...</span>
-            <span className="ctx-item-shortcut">M</span>
-          </button>
+          {!isDiscoverTrack && !isRecentlyPlayedTrack && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onMoveTracks?.([track.id]);
+              }}
+            >
+              <FolderInput size={14} />
+              <span className="ctx-item-label">Move Track...</span>
+              <span className="ctx-item-shortcut">M</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -526,20 +632,22 @@ export const ContextMenu: React.FC<Props> = ({
             <span className="ctx-item-shortcut">⌘C</span>
           </button>
 
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              onClose();
-              onCopyItems?.('cut', [track]);
-            }}
-          >
-            <Scissors size={14} />
-            <span className="ctx-item-label">Cut Track</span>
-            <span className="ctx-item-shortcut">⌘X</span>
-          </button>
+          {!isDiscoverTrack && !isRecentlyPlayedTrack && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onCopyItems?.('cut', [track]);
+              }}
+            >
+              <Scissors size={14} />
+              <span className="ctx-item-label">Cut Track</span>
+              <span className="ctx-item-shortcut">⌘X</span>
+            </button>
+          )}
 
-          {clipboard && (
+          {!isDiscoverTrack && !isRecentlyPlayedTrack && clipboard && (
             <button
               type="button"
               className="ctx-item"
@@ -568,21 +676,23 @@ export const ContextMenu: React.FC<Props> = ({
 
             {submenuOpen === 'advanced' && (
               <div className="ctx-submenu">
-                <button
-                  type="button"
-                  className="ctx-item"
-                  onClick={e => {
-                    e.stopPropagation();
-                    onClose();
-                    onResolveIsrc?.(track);
-                  }}
-                >
-                  <Sparkles size={14} style={{ color: '#60a5fa' }} />
-                  <span className="ctx-item-label">Find Verified ISRC</span>
-                  <span className="ctx-item-shortcut">R</span>
-                </button>
+                {!isDiscoverTrack && !isRecentlyPlayedTrack && (
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    onClick={e => {
+                      e.stopPropagation();
+                      onClose();
+                      onResolveIsrc?.(track);
+                    }}
+                  >
+                    <Sparkles size={14} style={{ color: '#60a5fa' }} />
+                    <span className="ctx-item-label">Find Verified ISRC</span>
+                    <span className="ctx-item-shortcut">R</span>
+                  </button>
+                )}
 
-                <div className="ctx-divider" />
+                {!isDiscoverTrack && !isRecentlyPlayedTrack && <div className="ctx-divider" />}
 
                 <button
                   type="button"
@@ -613,21 +723,24 @@ export const ContextMenu: React.FC<Props> = ({
             )}
           </div>
 
-          <div className="ctx-divider" />
-
           {/* Danger */}
-          <button
-            type="button"
-            className="ctx-item danger"
-            onClick={() => {
-              onClose();
-              onDeleteTrack?.(track);
-            }}
-          >
-            <Trash2 size={14} />
-            <span className="ctx-item-label">Delete Track</span>
-            <span className="ctx-item-shortcut">⌫</span>
-          </button>
+          {!isDiscoverTrack && !isRecentlyPlayedTrack && (
+            <>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                className="ctx-item danger"
+                onClick={() => {
+                  onClose();
+                  onDeleteTrack?.(track);
+                }}
+              >
+                <Trash2 size={14} />
+                <span className="ctx-item-label">Delete Track</span>
+                <span className="ctx-item-shortcut">⌫</span>
+              </button>
+            </>
+          )}
         </>
       );
     }
@@ -646,6 +759,8 @@ export const ContextMenu: React.FC<Props> = ({
 
       // Multi-Container Selection Actions
       if (isMulti && count > 1) {
+        const isDiscoverBatch = selectedNodes.some(n => n.id.startsWith('discover:'));
+
         return (
           <>
             <div className="ctx-header">
@@ -690,16 +805,35 @@ export const ContextMenu: React.FC<Props> = ({
 
             <div className="ctx-divider" />
 
+            {/* Discover batch save */}
+            {isDiscoverBatch && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  selectedNodes.forEach(n => onSaveDiscoverToLibrary?.(n));
+                }}
+              >
+                <Plus size={14} style={{ color: '#818cf8' }} />
+                <span className="ctx-item-label" style={{ fontWeight: 500 }}>Save {count} Releases to Library</span>
+              </button>
+            )}
+
             {/* Batch Album Completion Status */}
-            {albumCount > 0 && (
+            {!isDiscoverBatch && albumCount > 0 && (
               <>
                 <button
                   type="button"
                   className="ctx-item"
                   onClick={() => {
                     onClose();
-                    const albumsToMark = albumNodes.map(n => ({ artist: n.tracks?.[0]?.a, album: n.name }));
-                    onBatchToggleAlbumsCompleted?.(albumsToMark, true);
+                    if (onBatchToggleItemsCompleted) {
+                      onBatchToggleItemsCompleted(albumNodes, true);
+                    } else {
+                      const albumsToMark = albumNodes.map(n => ({ artist: n.tracks?.[0]?.a, album: n.name }));
+                      onBatchToggleAlbumsCompleted?.(albumsToMark, true);
+                    }
                   }}
                 >
                   <CheckCircle2 size={14} style={{ color: '#22c55e' }} />
@@ -713,8 +847,12 @@ export const ContextMenu: React.FC<Props> = ({
                   className="ctx-item"
                   onClick={() => {
                     onClose();
-                    const albumsToMark = albumNodes.map(n => ({ artist: n.tracks?.[0]?.a, album: n.name }));
-                    onBatchToggleAlbumsCompleted?.(albumsToMark, false);
+                    if (onBatchToggleItemsCompleted) {
+                      onBatchToggleItemsCompleted(albumNodes, false);
+                    } else {
+                      const albumsToMark = albumNodes.map(n => ({ artist: n.tracks?.[0]?.a, album: n.name }));
+                      onBatchToggleAlbumsCompleted?.(albumsToMark, false);
+                    }
                   }}
                 >
                   <RotateCcw size={14} style={{ color: '#f59e0b' }} />
@@ -727,7 +865,7 @@ export const ContextMenu: React.FC<Props> = ({
             )}
 
             {/* Batch Artist Full Discography Import */}
-            {artistCount > 0 && (
+            {!isDiscoverBatch && artistCount > 0 && (
               <button
                 type="button"
                 className="ctx-item"
@@ -758,76 +896,149 @@ export const ContextMenu: React.FC<Props> = ({
               <span className="ctx-item-shortcut">⌘C</span>
             </button>
 
-            <button
-              type="button"
-              className="ctx-item"
-              onClick={() => {
-                onClose();
-                onCopyItems?.('cut', undefined, undefined, selectedNodes);
-              }}
-            >
-              <Scissors size={14} />
-              <span className="ctx-item-label">Cut {count} Containers</span>
-              <span className="ctx-item-shortcut">⌘X</span>
-            </button>
+            {!isDiscoverBatch && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onCopyItems?.('cut', undefined, undefined, selectedNodes);
+                }}
+              >
+                <Scissors size={14} />
+                <span className="ctx-item-label">Cut {count} Containers</span>
+                <span className="ctx-item-shortcut">⌘X</span>
+              </button>
+            )}
 
-            {/* Advanced Batch Tools */}
-            <div
-              className="ctx-item ctx-submenu-trigger"
-              onMouseEnter={() => setSubmenuOpen('advanced')}
-              onMouseLeave={() => setSubmenuOpen(null)}
-            >
-              <SlidersHorizontal size={14} style={{ color: '#a78bfa' }} />
-              <span className="ctx-item-label">Advanced Tools ({count})</span>
-              <ChevronRight size={13} style={{ color: 'var(--mu)', marginLeft: 'auto' }} />
+            {!isDiscoverBatch && (
+              <div
+                className="ctx-item ctx-submenu-trigger"
+                onMouseEnter={() => setSubmenuOpen('advanced')}
+                onMouseLeave={() => setSubmenuOpen(null)}
+              >
+                <SlidersHorizontal size={14} style={{ color: '#a78bfa' }} />
+                <span className="ctx-item-label">Advanced Tools ({count})</span>
+                <ChevronRight size={13} style={{ color: 'var(--mu)', marginLeft: 'auto' }} />
 
-              {submenuOpen === 'advanced' && (
-                <div className="ctx-submenu">
-                  <button
-                    type="button"
-                    className="ctx-item"
-                    onClick={e => {
-                      e.stopPropagation();
-                      onClose();
-                      onBatchRefreshArtwork?.(selectedNodes);
-                    }}
-                  >
-                    <ImageIcon size={14} />
-                    <span className="ctx-item-label">Refresh Discogs Artwork</span>
+                {submenuOpen === 'advanced' && (
+                  <div className="ctx-submenu">
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={e => {
+                        e.stopPropagation();
+                        onClose();
+                        onBatchRefreshArtwork?.(selectedNodes);
+                      }}
+                    >
+                      <ImageIcon size={14} />
+                      <span className="ctx-item-label">Refresh Discogs Artwork</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={e => {
+                        e.stopPropagation();
+                        onClose();
+                        onBatchResolveNodeIsrcs?.(selectedNodes);
+                      }}
+                    >
+                      <Sparkles size={14} style={{ color: '#60a5fa' }} />
+                      <span className="ctx-item-label">Resolve Missing ISRCs</span>
+                      <span className="ctx-item-shortcut">R</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!isDiscoverBatch && (
+              <>
+                <div className="ctx-divider" />
+
+                {/* Batch Set Category */}
+                <div
+                  className="ctx-submenu-parent"
+                  onMouseEnter={() => setActiveSubmenu('batch-category')}
+                  onMouseLeave={() => setActiveSubmenu(null)}
+                >
+                  <button type="button" className="ctx-item">
+                    <FolderTree size={14} style={{ color: '#a78bfa' }} />
+                    <span className="ctx-item-label">Set Category for {selectedNodes.length} Containers...</span>
+                    <ChevronRight size={12} className="ctx-arrow" />
                   </button>
 
-                  <button
-                    type="button"
-                    className="ctx-item"
-                    onClick={e => {
-                      e.stopPropagation();
-                      onClose();
-                      onBatchResolveNodeIsrcs?.(selectedNodes);
-                    }}
-                  >
-                    <Sparkles size={14} style={{ color: '#60a5fa' }} />
-                    <span className="ctx-item-label">Resolve Missing ISRCs</span>
-                    <span className="ctx-item-shortcut">R</span>
-                  </button>
+                  {activeSubmenu === 'batch-category' && (
+                    <div className="ctx-submenu">
+                      {availableCategories && availableCategories.length > 0 && (
+                        <>
+                          {availableCategories.map(cat => (
+                            <button
+                              key={cat}
+                              type="button"
+                              className="ctx-item"
+                              onClick={() => {
+                                onClose();
+                                onBatchSetNodeCategory?.(selectedNodes, cat);
+                              }}
+                            >
+                              <span style={{ width: 13 }} />
+                              <span className="ctx-item-label">{cat}</span>
+                            </button>
+                          ))}
+                          <div className="ctx-divider" />
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="ctx-item"
+                        onClick={() => {
+                          onClose();
+                          const newCat = window.prompt('Enter new category name:');
+                          if (newCat && newCat.trim()) {
+                            onBatchSetNodeCategory?.(selectedNodes, newCat.trim());
+                          }
+                        }}
+                      >
+                        <Plus size={13} />
+                        <span className="ctx-item-label">New Category...</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ctx-item danger"
+                        onClick={() => {
+                          onClose();
+                          onBatchSetNodeCategory?.(selectedNodes, null);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span className="ctx-item-label">Clear Category</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
 
-            <div className="ctx-divider" />
-
-            {/* Batch Delete Containers */}
-            <button
-              type="button"
-              className="ctx-item danger"
-              onClick={() => {
-                onClose();
-                onBatchDeleteNodes?.(selectedNodes);
-              }}
-            >
-              <Trash2 size={14} />
-              <span className="ctx-item-label">Delete {count} Containers</span>
-              <span className="ctx-item-shortcut">⌫</span>
-            </button>
+                {/* Batch Delete Containers */}
+                {selectedNodes.some(n => n.id !== SYSTEM_RECENTLY_PLAYED_ID && n.id !== SYSTEM_FOLDER_ID) && (
+                  <button
+                    type="button"
+                    className="ctx-item danger"
+                    onClick={() => {
+                      onClose();
+                      onBatchDeleteNodes?.(selectedNodes.filter(n => n.id !== SYSTEM_RECENTLY_PLAYED_ID && n.id !== SYSTEM_FOLDER_ID));
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    <span className="ctx-item-label">
+                      Delete {selectedNodes.filter(n => n.id !== SYSTEM_RECENTLY_PLAYED_ID && n.id !== SYSTEM_FOLDER_ID).length} Containers
+                    </span>
+                    <span className="ctx-item-shortcut">⌫</span>
+                  </button>
+                )}
+              </>
+            )}
           </>
         );
       }
@@ -837,29 +1048,128 @@ export const ContextMenu: React.FC<Props> = ({
       const isAlbum = node.type === 'Album';
       const isArtist = node.type === 'Artist';
 
+      // Discover (Unindexed) Node Actions - read-only, cannot be edited or added to
+      if (node.id.startsWith('discover:')) {
+        return (
+          <>
+            <div className="ctx-header">
+              <CoverArt
+                id={node.id}
+                src={node.cover_url || node.tracks?.[0]?.cover_url}
+                alt={node.name}
+                size={32}
+                type={isArtist ? 'artist' : 'album'}
+                seed={node.name}
+                rounded={isArtist ? 'full' : 4}
+              />
+              <div className="ctx-header-meta">
+                <div className="ctx-header-title">{node.name}</div>
+                <div className="ctx-header-sub">
+                  <span className="active-hero-badge" style={{ fontSize: 9, background: 'rgba(99, 102, 241, 0.25)', color: '#c7d2fe', border: '1px solid rgba(99, 102, 241, 0.4)' }}>
+                    {node.type.toUpperCase()}
+                  </span>
+                  <span> · Unindexed profile</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="ctx-divider" />
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onSaveDiscoverToLibrary?.(node);
+              }}
+            >
+              <Plus size={14} style={{ color: '#818cf8' }} />
+              <span className="ctx-item-label" style={{ fontWeight: 500 }}>Save to Library</span>
+            </button>
+
+            {onOpenInNewWorkspace && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onOpenInNewWorkspace(node);
+                }}
+              >
+                <ExternalLink size={14} style={{ color: '#38bdf8' }} />
+                <span className="ctx-item-label">Open in New Workspace</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={e => {
+                e.stopPropagation();
+                onClose();
+                handleCopy(node.name, 'Name');
+              }}
+            >
+              <Copy size={14} />
+              <span className="ctx-item-label">Copy Name</span>
+            </button>
+          </>
+        );
+      }
+
       return (
         <>
           {/* Header Preview */}
-          <div className="ctx-header">
-            <CoverArt
-              id={node.id}
-              src={isFolder ? null : (node.cover_url || node.tracks?.[0]?.cover_url)}
-              alt={node.name}
-              size={32}
-              type={isArtist ? 'artist' : isFolder ? 'folder' : 'album'}
-              seed={node.name}
-              rounded={isArtist ? 'full' : 4}
-            />
-            <div className="ctx-header-meta">
-              <div className="ctx-header-title">{node.name}</div>
-              <div className="ctx-header-sub">
-                <span className="active-hero-badge" style={{ fontSize: 9 }}>{node.type.toUpperCase()}</span>
-                <span> · {node.tracks?.length || 0} tracks</span>
+          {(() => {
+            const resolvedNodeCover = isFolder ? null : (node.cover_url || node.tracks?.[0]?.cover_url || resolveCoverArt?.(node) || null);
+            return (
+              <div className="ctx-header">
+                <CoverArt
+                  id={node.id}
+                  src={resolvedNodeCover}
+                  alt={node.name}
+                  size={32}
+                  type={isArtist ? 'artist' : isFolder ? 'folder' : 'album'}
+                  seed={node.name}
+                  rounded={isArtist ? 'full' : 4}
+                />
+                <div className="ctx-header-meta">
+                  <div className="ctx-header-title">{node.name}</div>
+                  <div className="ctx-header-sub">
+                    <span className="active-hero-badge" style={{ fontSize: 9 }}>{node.type.toUpperCase()}</span>
+                    <span> · {node.tracks?.length || 0} tracks</span>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
+            );
+          })()}
 
           <div className="ctx-divider" />
+
+          {/* Share Album or Artist */}
+          {(isAlbum || isArtist) && onShareItem && (
+            <>
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onShareItem({
+                    type: isArtist ? 'artist' : 'album',
+                    title: node.name,
+                    artist: isArtist ? node.name : (node.tracks?.[0]?.a || ''),
+                    cover_url: isFolder ? undefined : (node.cover_url || node.tracks?.[0]?.cover_url || resolveCoverArt?.(node) || undefined),
+                    year: node.tracks?.[0]?.y,
+                    mb: node.tracks?.[0]?.mb || undefined,
+                  });
+                }}
+              >
+                <Share2 size={14} />
+                <span className="ctx-item-label">Share {isArtist ? 'Artist...' : 'Album...'}</span>
+              </button>
+              <div className="ctx-divider" />
+            </>
+          )}
 
           {/* Open in New Workspace (Option 3 Dock) */}
           {onOpenInNewWorkspace && (
@@ -880,7 +1190,7 @@ export const ContextMenu: React.FC<Props> = ({
             </>
           )}
 
-          {/* Folder Album Completion Mode Toggle */}
+          {/* Folder Completion Mode Toggle */}
           {(isFolder || isArtist) && onToggleFolderCompletion && (
             <>
               {(() => {
@@ -896,7 +1206,7 @@ export const ContextMenu: React.FC<Props> = ({
                   >
                     <ShieldCheck size={14} style={{ color: isEnabled ? '#22c55e' : '#71717a' }} />
                     <span className="ctx-item-label" style={{ fontWeight: 500 }}>
-                      Album Completion Mode
+                      Completion Mode
                     </span>
                     <span
                       className={`settings-status-badge ${isEnabled ? 'enabled' : ''}`}
@@ -942,7 +1252,38 @@ export const ContextMenu: React.FC<Props> = ({
             </>
           )}
 
-          {/* 1. TOP ITEM: Search Releases (with attached Add Track Manually & Discography dropdown selection) */}
+          {/* Sync Tracklist & Deduplicate for Library Album nodes */}
+          {isAlbum && !node.id.startsWith('discover:') && (
+            <>
+              {onSyncAlbumTracklist && (
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    onClose();
+                    onSyncAlbumTracklist(node.id);
+                  }}
+                >
+                  <RotateCcw size={14} style={{ color: '#818cf8' }} />
+                  <span className="ctx-item-label">Sync Official Tracklist</span>
+                </button>
+              )}
+              {onDeduplicateAlbum && (
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    onClose();
+                    onDeduplicateAlbum(node.id);
+                  }}
+                >
+                  <Layers size={14} style={{ color: '#f59e0b' }} />
+                  <span className="ctx-item-label">Deduplicate Album</span>
+                </button>
+              )}
+              <div className="ctx-divider" />
+            </>
+          )}
           <div
             className="ctx-item ctx-submenu-trigger"
             onMouseEnter={() => setSubmenuOpen('addMusic')}
@@ -969,7 +1310,7 @@ export const ContextMenu: React.FC<Props> = ({
                   }}
                 >
                   <Sparkles size={14} style={{ color: '#60a5fa' }} />
-                  <span className="ctx-item-label">Search Releases (Discogs / Deezer)</span>
+                  <span className="ctx-item-label">Search Releases</span>
                   <span className="ctx-item-shortcut">A</span>
                 </button>
                 <button
@@ -1004,19 +1345,21 @@ export const ContextMenu: React.FC<Props> = ({
             )}
           </div>
 
-          {/* 2. Open Container */}
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              onClose();
-              onSelectNode?.(node);
-            }}
-          >
-            <ExternalLink size={14} />
-            <span className="ctx-item-label">Open Container</span>
-            <span className="ctx-item-shortcut">Enter</span>
-          </button>
+          {/* 2. Open Container (Hidden if this container page is already open) */}
+          {node.id !== activeNodeId && (!activeNode || node.id !== activeNode.id) && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onSelectNode?.(node);
+              }}
+            >
+              <ExternalLink size={14} />
+              <span className="ctx-item-label">Open Container</span>
+              <span className="ctx-item-shortcut">Enter</span>
+            </button>
+          )}
 
           <div className="ctx-divider" />
 
@@ -1164,33 +1507,120 @@ export const ContextMenu: React.FC<Props> = ({
 
           <div className="ctx-divider" />
 
-          {/* 6. Rename / Edit Container */}
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              onClose();
-              onEditNode?.(node);
-            }}
-          >
-            <Pencil size={14} />
-            <span className="ctx-item-label">Rename / Edit Container...</span>
-            <span className="ctx-item-shortcut">E</span>
-          </button>
+          {/* 5b. Set Category (for regular folders) */}
+          {node.id !== SYSTEM_RECENTLY_PLAYED_ID && node.id !== SYSTEM_FOLDER_ID && (
+            <div
+              className="ctx-submenu-parent"
+              onMouseEnter={() => setActiveSubmenu('category')}
+              onMouseLeave={() => setActiveSubmenu(null)}
+            >
+              <button type="button" className="ctx-item">
+                <FolderTree size={14} style={{ color: '#a78bfa' }} />
+                <span className="ctx-item-label">
+                  {node.category ? `Category: ${node.category}` : 'Set Category...'}
+                </span>
+                <ChevronRight size={12} className="ctx-arrow" />
+              </button>
 
-          {/* 7. Delete Container */}
-          <button
-            type="button"
-            className="ctx-item danger"
-            onClick={() => {
-              onClose();
-              onDeleteNode?.(node);
-            }}
-          >
-            <Trash2 size={14} />
-            <span className="ctx-item-label">Delete Container</span>
-            <span className="ctx-item-shortcut">⌫</span>
-          </button>
+              {activeSubmenu === 'category' && (
+                <div className="ctx-submenu">
+                  {availableCategories && availableCategories.length > 0 && (
+                    <>
+                      {availableCategories.map(cat => (
+                        <button
+                          key={cat}
+                          type="button"
+                          className="ctx-item"
+                          onClick={() => {
+                            onClose();
+                            onSetNodeCategory?.(node, cat);
+                          }}
+                        >
+                          {node.category === cat ? <Check size={13} style={{ color: '#38bdf8' }} /> : <span style={{ width: 13 }} />}
+                          <span className="ctx-item-label">{cat}</span>
+                        </button>
+                      ))}
+                      <div className="ctx-divider" />
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    onClick={() => {
+                      onClose();
+                      const newCat = window.prompt('Enter new category name:');
+                      if (newCat && newCat.trim()) {
+                        onSetNodeCategory?.(node, newCat.trim());
+                      }
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span className="ctx-item-label">New Category...</span>
+                  </button>
+                  {node.category && (
+                    <button
+                      type="button"
+                      className="ctx-item danger"
+                      onClick={() => {
+                        onClose();
+                        onSetNodeCategory?.(node, null);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      <span className="ctx-item-label">Remove Category</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 6. Rename / Edit Container (Immutable for system folders) */}
+          {node.id !== SYSTEM_RECENTLY_PLAYED_ID && node.id !== SYSTEM_FOLDER_ID && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onEditNode?.(node);
+              }}
+            >
+              <Pencil size={14} />
+              <span className="ctx-item-label">Rename / Edit Container...</span>
+              <span className="ctx-item-shortcut">E</span>
+            </button>
+          )}
+
+          {/* 6b. Deezer Recently Played Sync Action */}
+          {node.id === SYSTEM_RECENTLY_PLAYED_ID && onSyncDeezerRecentlyPlayed && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onSyncDeezerRecentlyPlayed();
+              }}
+            >
+              <RefreshCw size={14} style={{ color: '#38bdf8' }} />
+              <span className="ctx-item-label">Sync Deezer History Now</span>
+            </button>
+          )}
+
+          {/* 7. Delete Container (Inremovable for system folders) */}
+          {node.id !== SYSTEM_RECENTLY_PLAYED_ID && node.id !== SYSTEM_FOLDER_ID && (
+            <button
+              type="button"
+              className="ctx-item danger"
+              onClick={() => {
+                onClose();
+                onDeleteNode?.(node);
+              }}
+            >
+              <Trash2 size={14} />
+              <span className="ctx-item-label">Delete Container</span>
+              <span className="ctx-item-shortcut">⌫</span>
+            </button>
+          )}
         </>
       );
     }
@@ -1201,6 +1631,127 @@ export const ContextMenu: React.FC<Props> = ({
     if (target.type === 'table') {
       const activeNode = target.activeNode;
       const isAlbum = activeNode?.type === 'Album';
+
+      // System Recently Played Table Actions - unchangeable read-only folder
+      if (activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+        return (
+          <>
+            <div className="ctx-header">
+              <div className="ctx-header-icon" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8' }}>
+                <Clock size={16} />
+              </div>
+              <div className="ctx-header-meta">
+                <div className="ctx-header-title">{activeNode.name}</div>
+                <div className="ctx-header-sub">
+                  <span className="active-hero-badge" style={{ fontSize: 9 }}>SYSTEM FOLDER</span>
+                  <span> · Unchangeable History</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="ctx-divider" />
+
+            {onSyncDeezerRecentlyPlayed && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onSyncDeezerRecentlyPlayed();
+                }}
+              >
+                <RefreshCw size={14} style={{ color: '#38bdf8' }} />
+                <span className="ctx-item-label" style={{ fontWeight: 500 }}>Sync Deezer History Now</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onOpenCommandPalette?.();
+              }}
+            >
+              <Command size={14} />
+              <span className="ctx-item-label">Command Palette</span>
+              <span className="ctx-item-shortcut">⌘K</span>
+            </button>
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onRefreshLibrary?.();
+              }}
+            >
+              <RefreshCw size={14} />
+              <span className="ctx-item-label">Refresh Library</span>
+            </button>
+          </>
+        );
+      }
+
+      // Discover (Unindexed) Table Actions - read-only
+      if (activeNode?.id.startsWith('discover:')) {
+        return (
+          <>
+            <div className="ctx-header">
+              <div className="ctx-header-icon" style={{ background: 'rgba(99, 102, 241, 0.2)', color: '#a5b4fc', border: '1px solid rgba(99, 102, 241, 0.4)' }}>
+                <Compass size={16} />
+              </div>
+              <div className="ctx-header-meta">
+                <div className="ctx-header-title">{activeNode.name}</div>
+                <div className="ctx-header-sub">
+                  <span className="active-hero-badge" style={{ fontSize: 9 }}>{activeNode.type.toUpperCase()}</span>
+                  <span> · Unindexed profile</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="ctx-divider" />
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onSaveDiscoverToLibrary?.(activeNode);
+              }}
+            >
+              <Plus size={14} style={{ color: '#818cf8' }} />
+              <span className="ctx-item-label" style={{ fontWeight: 500 }}>Save to Library</span>
+            </button>
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                onOpenCommandPalette?.();
+              }}
+            >
+              <Command size={14} />
+              <span className="ctx-item-label">Command Palette</span>
+              <span className="ctx-item-shortcut">⌘K</span>
+            </button>
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={e => {
+                e.stopPropagation();
+                onClose();
+                handleCopy(activeNode.name, 'Name');
+              }}
+            >
+              <Copy size={14} />
+              <span className="ctx-item-label">Copy Name</span>
+            </button>
+          </>
+        );
+      }
       return (
         <>
           <div className="ctx-header">
@@ -1215,7 +1766,32 @@ export const ContextMenu: React.FC<Props> = ({
 
           <div className="ctx-divider" />
 
-          {/* Folder Album Completion Mode Toggle for Active Container */}
+          {/* Share Active Album or Artist */}
+          {activeNode && (activeNode.type === 'Album' || activeNode.type === 'Artist') && onShareItem && (
+            <>
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  onClose();
+                  onShareItem({
+                    type: activeNode.type === 'Artist' ? 'artist' : 'album',
+                    title: activeNode.name,
+                    artist: activeNode.type === 'Artist' ? activeNode.name : (activeNode.tracks?.[0]?.a || ''),
+                    cover_url: activeNode.cover_url || activeNode.tracks?.[0]?.cover_url || resolveCoverArt?.(activeNode) || undefined,
+                    year: activeNode.tracks?.[0]?.y,
+                    mb: activeNode.tracks?.[0]?.mb || undefined,
+                  });
+                }}
+              >
+                <Share2 size={14} />
+                <span className="ctx-item-label">Share {activeNode.type === 'Artist' ? 'Artist...' : 'Album...'}</span>
+              </button>
+              <div className="ctx-divider" />
+            </>
+          )}
+
+          {/* Folder Completion Mode Toggle for Active Container */}
           {activeNode && (activeNode.type === 'Folder' || activeNode.type === 'Artist') && onToggleFolderCompletion && (
             <>
               {(() => {
@@ -1231,7 +1807,7 @@ export const ContextMenu: React.FC<Props> = ({
                   >
                     <ShieldCheck size={14} style={{ color: isEnabled ? '#22c55e' : '#71717a' }} />
                     <span className="ctx-item-label" style={{ fontWeight: 500 }}>
-                      Album Completion Mode
+                      Completion Mode
                     </span>
                     <span
                       className={`settings-status-badge ${isEnabled ? 'enabled' : ''}`}
@@ -1267,7 +1843,7 @@ export const ContextMenu: React.FC<Props> = ({
                       <CheckCircle2 size={14} style={{ color: '#22c55e' }} />
                     )}
                     <span className="ctx-item-label" style={{ fontWeight: 500 }}>
-                      {isCompleted ? 'Mark Album as Incomplete' : 'Mark Album as Completed'}
+                      {isCompleted ? 'Mark Incomplete' : 'Mark Completed'}
                     </span>
                     <span className="ctx-item-shortcut">C</span>
                   </button>
@@ -1277,7 +1853,38 @@ export const ContextMenu: React.FC<Props> = ({
             </>
           )}
 
-          {/* 1. TOP ITEM: Search Releases (with attached Add Track Manually dropdown selection) */}
+          {/* Sync Tracklist & Deduplicate for Active Library Album */}
+          {isAlbum && activeNode && !activeNode.id.startsWith('discover:') && (
+            <>
+              {onSyncAlbumTracklist && (
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    onClose();
+                    onSyncAlbumTracklist(activeNode.id);
+                  }}
+                >
+                  <RotateCcw size={14} style={{ color: '#818cf8' }} />
+                  <span className="ctx-item-label">Sync Official Tracklist</span>
+                </button>
+              )}
+              {onDeduplicateAlbum && (
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    onClose();
+                    onDeduplicateAlbum(activeNode.id);
+                  }}
+                >
+                  <Layers size={14} style={{ color: '#f59e0b' }} />
+                  <span className="ctx-item-label">Deduplicate Album</span>
+                </button>
+              )}
+              <div className="ctx-divider" />
+            </>
+          )}
           <div
             className="ctx-item ctx-submenu-trigger"
             onMouseEnter={() => setSubmenuOpen('addMusic')}
@@ -1304,7 +1911,7 @@ export const ContextMenu: React.FC<Props> = ({
                   }}
                 >
                   <Sparkles size={14} style={{ color: '#60a5fa' }} />
-                  <span className="ctx-item-label">Search Releases (Discogs / Deezer)</span>
+                  <span className="ctx-item-label">Search Releases</span>
                   <span className="ctx-item-shortcut">A</span>
                 </button>
                 <button
@@ -1492,7 +2099,7 @@ export const ContextMenu: React.FC<Props> = ({
                   }}
                 >
                   <Sparkles size={14} style={{ color: '#60a5fa' }} />
-                  <span className="ctx-item-label">Search Releases (Discogs / Deezer)</span>
+                  <span className="ctx-item-label">Search Releases</span>
                   <span className="ctx-item-shortcut">A</span>
                 </button>
                 <button

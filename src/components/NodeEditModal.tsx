@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import type { LibraryNode } from '../types';
+import { SYSTEM_FOLDER_ID, SYSTEM_FOLDER_NAME, SYSTEM_RECENTLY_PLAYED_ID } from '../types';
 import { updateNode, deleteNode } from '../api';
 import { CoverArt, getDiceBearUrl } from './CoverArt';
 import type { FunkyVariant } from './CoverArt';
@@ -12,6 +13,8 @@ interface Props {
   onClose: () => void;
   allTreeNodes: LibraryNode[];
   onUpdated: (newActiveId?: string) => void;
+  /** User-created categories (there are no built-in defaults). */
+  availableCategories?: string[];
 }
 
 export const NodeEditModal: React.FC<Props> = ({
@@ -19,18 +22,37 @@ export const NodeEditModal: React.FC<Props> = ({
   isOpen,
   onClose,
   allTreeNodes,
+  availableCategories,
   onUpdated,
 }) => {
   const [name, setName] = useState('');
+  const [category, setCategory] = useState('');
   const [parentId, setParentId] = useState<string | null>(null);
   const [coverUrl, setCoverUrl] = useState('');
   const [variant, setVariant] = useState<FunkyVariant | 'auto'>('auto');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isSystem = node?.id === SYSTEM_FOLDER_ID;
+  const isRecentlyPlayed = node?.id === SYSTEM_RECENTLY_PLAYED_ID;
+  const isLockedSystem = isSystem || isRecentlyPlayed;
+
+  const existingCategories = useMemo(() => {
+    const set = new Set<string>(availableCategories || []);
+    const collect = (nodes: LibraryNode[]) => {
+      for (const n of nodes) {
+        if (n.category && n.category.trim()) set.add(n.category.trim());
+        if (n.children) collect(n.children);
+      }
+    };
+    collect(allTreeNodes);
+    return Array.from(set);
+  }, [allTreeNodes, availableCategories]);
+
   useEffect(() => {
     if (node) {
       setName(node.name);
+      setCategory(node.category || '');
       setParentId(node.parent_id || null);
       setCoverUrl(node.cover_url || '');
       setVariant('auto');
@@ -50,10 +72,11 @@ export const NodeEditModal: React.FC<Props> = ({
     setError(null);
     try {
       await updateNode(node.id, {
-        name: name.trim(),
+        name: isSystem ? SYSTEM_FOLDER_NAME : name.trim(),
         type: 'Folder',
-        parent_id: parentId || null,
+        parent_id: isLockedSystem ? null : (parentId || null),
         cover_url: coverUrl.trim() || undefined,
+        category: isLockedSystem ? (null as any) : (category.trim() || null as any),
       });
       onUpdated(node.id);
       onClose();
@@ -65,6 +88,15 @@ export const NodeEditModal: React.FC<Props> = ({
   };
 
   const handleDelete = async () => {
+    if (isSystem) {
+      setError('Cannot delete inremovable System folder');
+      return;
+    }
+    if (isRecentlyPlayed) {
+      setError('Cannot delete inremovable Recently Played system folder');
+      return;
+    }
+
     const confirmMsg = `Are you sure you want to delete folder "${node.name}"?\n(Child folders and tracks inside will be deleted)`;
     if (!window.confirm(confirmMsg)) return;
 
@@ -107,14 +139,69 @@ export const NodeEditModal: React.FC<Props> = ({
         <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {/* Folder Name */}
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--mu)' }}>
-            Folder Name
+            Folder Name {isSystem && <span style={{ color: '#38bdf8', fontSize: 10 }}>(Locked for System folder)</span>}
             <input
               type="text"
-              value={name}
-              onChange={e => setName(e.target.value)}
-              autoFocus
+              value={isSystem ? SYSTEM_FOLDER_NAME : name}
+              onChange={e => !isSystem && setName(e.target.value)}
+              disabled={isSystem}
+              autoFocus={!isSystem}
             />
           </label>
+
+          {/* Category Input (Sections folder in library drawer & selectors) */}
+          {!isLockedSystem && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 12, color: 'var(--mu)' }}>Category (sections folder in library drawer &amp; selectors)</span>
+                {category && (
+                  <button
+                    type="button"
+                    onClick={() => setCategory('')}
+                    style={{ background: 'transparent', border: 'none', color: '#f87171', fontSize: 10, cursor: 'pointer', padding: 0 }}
+                  >
+                    Clear Category
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                list="edit-crate-categories-list"
+                placeholder="Category name (optional)"
+                value={category}
+                onChange={e => setCategory(e.target.value)}
+                style={{ width: '100%', fontSize: 12, padding: '6px 8px' }}
+              />
+              <datalist id="edit-crate-categories-list">
+                {existingCategories.map(cat => (
+                  <option key={cat} value={cat} />
+                ))}
+              </datalist>
+              {existingCategories.length > 0 && (
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                  {existingCategories.map(cat => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setCategory(cat)}
+                      style={{
+                        fontSize: 10,
+                        padding: '2px 7px',
+                        borderRadius: 4,
+                        border: '1px solid',
+                        borderColor: category === cat ? 'rgba(56, 189, 248, 0.4)' : 'rgba(255, 255, 255, 0.1)',
+                        background: category === cat ? 'rgba(56, 189, 248, 0.15)' : 'rgba(255, 255, 255, 0.04)',
+                        color: category === cat ? '#38bdf8' : 'var(--mu)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Funky Text-Generated Thumbnail Live Preview */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', background: 'rgba(255, 255, 255, 0.03)', borderRadius: 8, border: '1px solid var(--bd)' }}>
@@ -198,27 +285,42 @@ export const NodeEditModal: React.FC<Props> = ({
           </div>
 
           {/* Custom Parent Folder Picker Submenu (Excluding self and descendants) */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 12, color: 'var(--mu)' }}>Parent Folder</span>
-            <FolderPickerDropdown
-              selectedFolderId={parentId}
-              onSelectFolder={setParentId}
-              allTreeNodes={allTreeNodes}
-              excludeNodeId={node.id}
-              allowRoot={true}
-              placeholder="Select parent folder..."
-            />
-          </div>
+          {isLockedSystem ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 12, color: 'var(--mu)' }}>Parent Folder</span>
+              <div style={{ fontSize: 12, color: '#38bdf8', padding: '6px 10px', background: 'rgba(56, 189, 248, 0.08)', borderRadius: 5, border: '1px solid rgba(56, 189, 248, 0.2)' }}>
+                Root Library (Locked for {isSystem ? 'System' : 'Recently Played'} folder)
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 12, color: 'var(--mu)' }}>Parent Folder</span>
+              <FolderPickerDropdown
+                selectedFolderId={parentId}
+                onSelectFolder={setParentId}
+                allTreeNodes={allTreeNodes}
+                excludeNodeId={node.id}
+                allowRoot={true}
+                placeholder="Select parent folder..."
+              />
+            </div>
+          )}
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14 }}>
-            <button
-              type="button"
-              className="danger"
-              disabled={saving}
-              onClick={handleDelete}
-            >
-              Delete Folder
-            </button>
+            {!isLockedSystem ? (
+              <button
+                type="button"
+                className="danger"
+                disabled={saving}
+                onClick={handleDelete}
+              >
+                Delete Folder
+              </button>
+            ) : (
+              <div style={{ fontSize: 11, color: '#71717a' }}>
+                Inremovable System Folder
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="button" onClick={onClose} disabled={saving}>

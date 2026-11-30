@@ -1,4 +1,11 @@
 import type { LibraryNode, Track } from '../types';
+import {
+  SYSTEM_FOLDER_ID,
+  SYSTEM_FOLDER_NAME,
+  SYSTEM_RECENTLY_PLAYED_ID,
+  SYSTEM_RECENTLY_PLAYED_NAME,
+  isSystemNode,
+} from '../types';
 import { DEFAULT_SEED_DATA } from './defaultSeed';
 
 const DB_NAME = 'fmsort_library_db';
@@ -11,6 +18,7 @@ interface StoredNode {
   name: string;
   sort_order: number;
   cover_url?: string;
+  category?: string;
   created_at?: string;
 }
 
@@ -31,6 +39,7 @@ interface StoredTrack {
   key?: string;
   sort_order?: number;
   cover_url?: string;
+  played_at?: number | null;
   created_at?: string;
 }
 
@@ -135,8 +144,16 @@ function mapStoredTrack(st: StoredTrack): Track {
 
 // Seed Initial Library if Empty
 async function ensureSeedData() {
-  const nodeCount = await runTx('nodes', 'readonly', (stores) => reqToPromise(stores.nodes.count()));
-  if (nodeCount > 0) return;
+  const [allNodes, seedSetting] = await runTx(['nodes', 'settings'], 'readonly', async (stores) => {
+    const nodes = (await reqToPromise(stores.nodes.getAll())) as StoredNode[];
+    const seeded = (await reqToPromise(stores.settings.get('seed_initialized'))) as { value: string } | undefined;
+    return [nodes, seeded];
+  });
+
+  const hasNonSystemNodes = allNodes.some(n => !isSystemNode(n.id));
+  if (seedSetting?.value === 'true' || hasNonSystemNodes) {
+    return;
+  }
 
   await runTx(['nodes', 'tracks', 'settings'], 'readwrite', async (stores) => {
     for (const n of DEFAULT_SEED_DATA.nodes) {
@@ -162,9 +179,13 @@ async function ensureSeedData() {
         cover_url: t.cover_url,
       });
     }
-    stores.settings.put({ key: 'status_enabled', value: 'false' });
-    stores.settings.put({ key: 'completion_folder_ids', value: '[]' });
-    stores.settings.put({ key: 'completed_album_keys', value: '[]' });
+    stores.settings.put({ key: 'seed_initialized', value: 'true' });
+    const existingStatus = await reqToPromise(stores.settings.get('status_enabled'));
+    if (!existingStatus) stores.settings.put({ key: 'status_enabled', value: 'false' });
+    const existingFolders = await reqToPromise(stores.settings.get('completion_folder_ids'));
+    if (!existingFolders) stores.settings.put({ key: 'completion_folder_ids', value: '[]' });
+    const existingCompleted = await reqToPromise(stores.settings.get('completed_album_keys'));
+    if (!existingCompleted) stores.settings.put({ key: 'completed_album_keys', value: '[]' });
   });
 }
 
@@ -200,6 +221,7 @@ export async function clientFetchTree(): Promise<LibraryNode[]> {
       name: n.name,
       sort_order: n.sort_order,
       cover_url: n.cover_url,
+      category: n.category,
       children: [],
       tracks: tracksByNode.get(n.id) || [],
     });
@@ -234,6 +256,7 @@ export async function clientCreateNode(data: {
   name: string;
   sort_order?: number;
   cover_url?: string;
+  category?: string;
 }): Promise<LibraryNode> {
   const id = 'n_' + Math.random().toString(36).substring(2, 9);
   const newNode: StoredNode = {
@@ -243,6 +266,7 @@ export async function clientCreateNode(data: {
     name: data.name,
     sort_order: data.sort_order ?? 0,
     cover_url: data.cover_url || '',
+    category: data.category,
     created_at: new Date().toISOString(),
   };
 
@@ -255,6 +279,7 @@ export async function clientCreateNode(data: {
     name: data.name,
     sort_order: data.sort_order ?? 0,
     cover_url: data.cover_url,
+    category: data.category,
     children: [],
     tracks: [],
   };
@@ -262,15 +287,26 @@ export async function clientCreateNode(data: {
 
 export async function clientUpdateNode(
   id: string,
-  updates: { name?: string; type?: string; parent_id?: string | null; sort_order?: number; cover_url?: string }
+  updates: { name?: string; type?: string; parent_id?: string | null; sort_order?: number; cover_url?: string; category?: string | null }
 ): Promise<void> {
   await runTx('nodes', 'readwrite', async (stores) => {
     const existing = (await reqToPromise(stores.nodes.get(id))) as StoredNode | undefined;
     if (!existing) return;
 
-    if (updates.name !== undefined) existing.name = updates.name;
+    if (id === SYSTEM_FOLDER_ID) {
+      existing.parent_id = null;
+      existing.name = SYSTEM_FOLDER_NAME;
+    } else if (id === SYSTEM_RECENTLY_PLAYED_ID) {
+      existing.parent_id = null;
+      existing.category = undefined;
+      if (updates.name !== undefined) existing.name = updates.name;
+    } else {
+      if (updates.name !== undefined) existing.name = updates.name;
+      if (updates.parent_id !== undefined) existing.parent_id = updates.parent_id;
+      if (updates.category !== undefined) existing.category = updates.category || undefined;
+    }
+
     if (updates.type !== undefined) existing.type = updates.type;
-    if (updates.parent_id !== undefined) existing.parent_id = updates.parent_id;
     if (updates.sort_order !== undefined) existing.sort_order = updates.sort_order;
     if (updates.cover_url !== undefined) existing.cover_url = updates.cover_url;
 
@@ -278,7 +314,53 @@ export async function clientUpdateNode(
   });
 }
 
+/**
+ * Ensures system items exist and removes the legacy "System" root folder.
+ * System items (Recently Played, …) are rendered in a fixed strip above categories,
+ * so the old 'system' container is no longer used. Any children it had are moved to root.
+ */
+export async function clientEnsureSystemItems(): Promise<void> {
+  await ensureSeedData();
+  const allNodes = (await runTx('nodes', 'readonly', (stores) => reqToPromise(stores.nodes.getAll()))) as StoredNode[];
+  if (allNodes.some(n => n.id === SYSTEM_FOLDER_ID)) {
+    await runTx('nodes', 'readwrite', async (stores) => {
+      for (const child of allNodes.filter(n => n.parent_id === SYSTEM_FOLDER_ID)) {
+        child.parent_id = null;
+        stores.nodes.put(child);
+      }
+      stores.nodes.delete(SYSTEM_FOLDER_ID);
+    });
+  }
+  await clientEnsureRecentlyPlayedFolder();
+}
+
+export async function clientEnsureRecentlyPlayedFolder(): Promise<void> {
+  const allNodes = (await runTx('nodes', 'readonly', (stores) => reqToPromise(stores.nodes.getAll()))) as StoredNode[];
+  const existing = allNodes.find(n => n.id === SYSTEM_RECENTLY_PLAYED_ID);
+  if (!existing) {
+    const newNode: StoredNode = {
+      id: SYSTEM_RECENTLY_PLAYED_ID,
+      parent_id: null,
+      type: 'Folder',
+      name: SYSTEM_RECENTLY_PLAYED_NAME,
+      sort_order: -999,
+      cover_url: 'https://e-cdns-images.dzcdn.net/images/common/favicon/favicon-32x32.png',
+      created_at: new Date().toISOString(),
+    };
+    await runTx('nodes', 'readwrite', (stores) => stores.nodes.put(newNode));
+  } else if (existing.parent_id !== null) {
+    existing.parent_id = null;
+    await runTx('nodes', 'readwrite', (stores) => stores.nodes.put(existing));
+  }
+}
+
 export async function clientDeleteNode(id: string): Promise<void> {
+  if (id === SYSTEM_FOLDER_ID) {
+    throw new Error('Cannot delete inremovable System folder');
+  }
+  if (id === SYSTEM_RECENTLY_PLAYED_ID) {
+    throw new Error('Cannot delete inremovable Recently Played system folder');
+  }
   const allNodes = (await runTx('nodes', 'readonly', (stores) => reqToPromise(stores.nodes.getAll()))) as StoredNode[];
 
   // Collect descendants
@@ -310,6 +392,9 @@ export async function clientDeleteNode(id: string): Promise<void> {
 }
 
 export async function clientCreateTrack(nodeId: string, track: Partial<Track>): Promise<Track> {
+  if (nodeId === SYSTEM_RECENTLY_PLAYED_ID) {
+    throw new Error('Cannot manually add tracks to Recently Played');
+  }
   const allTracks = (await runTx('tracks', 'readonly', (stores) => reqToPromise(stores.tracks.getAll()))) as StoredTrack[];
   const maxId = allTracks.reduce((max, t) => Math.max(max, t.id), 1000);
   const newId = maxId + 1;
@@ -341,7 +426,7 @@ export async function clientCreateTrack(nodeId: string, track: Partial<Track>): 
 export async function clientUpdateTrack(id: number, track: Partial<Track>): Promise<void> {
   await runTx('tracks', 'readwrite', async (stores) => {
     const existing = (await reqToPromise(stores.tracks.get(id))) as StoredTrack | undefined;
-    if (!existing) return;
+    if (!existing || existing.node_id === SYSTEM_RECENTLY_PLAYED_ID) return;
 
     if (track.t !== undefined) existing.title = track.t;
     if (track.a !== undefined) existing.artist = track.a;
@@ -364,22 +449,31 @@ export async function clientUpdateTrack(id: number, track: Partial<Track>): Prom
 }
 
 export async function clientDeleteTrack(id: number): Promise<void> {
-  await runTx('tracks', 'readwrite', (stores) => stores.tracks.delete(id));
+  await runTx('tracks', 'readwrite', async (stores) => {
+    const existing = (await reqToPromise(stores.tracks.get(id))) as StoredTrack | undefined;
+    if (existing?.node_id === SYSTEM_RECENTLY_PLAYED_ID) return;
+    stores.tracks.delete(id);
+  });
 }
 
 export async function clientDeleteTracksBatch(ids: number[]): Promise<void> {
-  await runTx('tracks', 'readwrite', (stores) => {
+  await runTx('tracks', 'readwrite', async (stores) => {
     for (const id of ids) {
+      const existing = (await reqToPromise(stores.tracks.get(id))) as StoredTrack | undefined;
+      if (existing?.node_id === SYSTEM_RECENTLY_PLAYED_ID) continue;
       stores.tracks.delete(id);
     }
   });
 }
 
 export async function clientMoveTracksBatch(ids: number[], targetNodeId: string): Promise<void> {
+  if (targetNodeId === SYSTEM_RECENTLY_PLAYED_ID) {
+    throw new Error('Cannot move tracks into Recently Played');
+  }
   await runTx('tracks', 'readwrite', async (stores) => {
     for (const id of ids) {
       const track = (await reqToPromise(stores.tracks.get(id))) as StoredTrack | undefined;
-      if (track) {
+      if (track && track.node_id !== SYSTEM_RECENTLY_PLAYED_ID) {
         track.node_id = targetNodeId;
         stores.tracks.put(track);
       }
@@ -610,8 +704,136 @@ export async function clientImportLibrary(data: any): Promise<{ tree: LibraryNod
         stores.settings.put(s);
       }
     }
+    stores.settings.put({ key: 'seed_initialized', value: 'true' });
   });
 
   const tree = await clientFetchTree();
   return { tree };
+}
+
+// ==========================================
+// Client-side Album Deduplication & Sync Helpers
+// ==========================================
+
+export function normalizeTrackTitle(title: string): string {
+  if (!title) return '';
+  return title
+    .replace(/\s*[\(\[](?:feat\.?|featuring)[^\)\]]*[\)\]]/gi, '')
+    .replace(/\s*-\s*(?:feat\.?|featuring).*$/gi, '')
+    .replace(/\s*[\(\[](?:(?:\d{4}\s+)?(?:remaster(?:ed)?|digital master|album version|single version|radio edit|edit|mono|stereo|deluxe|bonus|live|expanded)[\s\w\/-]*|(?:\d{4}))[\)\]].*$/i, '')
+    .replace(/\s*-\s*(?:(?:\d{4}\s+)?remaster(?:ed)?|digital master|album version|single version|radio edit|edit|mono|stereo).*$/i, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^\w\s]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+export async function clientGetNodeById(id: string): Promise<LibraryNode | null> {
+  const [node, tracks] = await runTx(['nodes', 'tracks'], 'readonly', async (stores) => {
+    const n = (await reqToPromise(stores.nodes.get(id))) as StoredNode | undefined;
+    if (!n) return [undefined, [] as StoredTrack[]];
+    const allTracks = (await reqToPromise(stores.tracks.getAll())) as StoredTrack[];
+    return [n, allTracks.filter(t => t.node_id === id)];
+  });
+  if (!node) return null;
+  tracks.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || a.id - b.id);
+  return {
+    id: node.id,
+    parent_id: node.parent_id,
+    type: node.type,
+    name: node.name,
+    sort_order: node.sort_order,
+    cover_url: node.cover_url,
+    category: node.category,
+    children: [],
+    tracks: tracks.map(mapStoredTrack),
+  };
+}
+
+export async function clientGetTracksByNodeId(nodeId: string): Promise<Track[]> {
+  const allTracks = (await runTx('tracks', 'readonly', (stores) => reqToPromise(stores.tracks.getAll()))) as StoredTrack[];
+  return allTracks
+    .filter(t => t.node_id === nodeId)
+    .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || a.id - b.id)
+    .map(mapStoredTrack);
+}
+
+export async function clientDeduplicateAlbum(albumId: string): Promise<{ removedCount: number; remainingCount: number }> {
+  const tracks = await clientGetTracksByNodeId(albumId);
+  if (tracks.length === 0) return { removedCount: 0, remainingCount: 0 };
+
+  const groups = new Map<string, Track[]>();
+  for (const t of tracks) {
+    const norm = normalizeTrackTitle(t.t) || t.t.toLowerCase().trim();
+    if (!groups.has(norm)) groups.set(norm, []);
+    groups.get(norm)!.push(t);
+  }
+
+  const toKeep: Track[] = [];
+  const toDeleteIds: number[] = [];
+
+  for (const trs of groups.values()) {
+    if (trs.length === 1 && trs[0]) {
+      toKeep.push(trs[0]);
+    } else if (trs.length > 1) {
+      trs.sort((a, b) => {
+        const aHasIsrc = a.isrc && a.isrc !== '—' && a.isrc.length === 12 ? 1 : 0;
+        const bHasIsrc = b.isrc && b.isrc !== '—' && b.isrc.length === 12 ? 1 : 0;
+        if (aHasIsrc !== bHasIsrc) return bHasIsrc - aHasIsrc;
+        if ((a.y || 0) !== (b.y || 0)) return (b.y || 0) - (a.y || 0);
+        if ((a.len || 0) !== (b.len || 0)) return (b.len || 0) - (a.len || 0);
+        return a.id - b.id;
+      });
+      if (trs[0]) toKeep.push(trs[0]);
+      for (let i = 1; i < trs.length; i++) {
+        const dup = trs[i];
+        if (dup) toDeleteIds.push(dup.id);
+      }
+    }
+  }
+
+  await runTx('tracks', 'readwrite', async (stores) => {
+    for (const id of toDeleteIds) {
+      stores.tracks.delete(id);
+    }
+    toKeep.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || a.id - b.id);
+    for (let idx = 0; idx < toKeep.length; idx++) {
+      const t = toKeep[idx];
+      if (!t) continue;
+      const newOrder = idx + 1;
+      if (t.sort_order !== newOrder) {
+        const existing = (await reqToPromise(stores.tracks.get(t.id))) as StoredTrack | undefined;
+        if (existing) {
+          existing.sort_order = newOrder;
+          stores.tracks.put(existing);
+        }
+      }
+    }
+  });
+
+  return { removedCount: toDeleteIds.length, remainingCount: toKeep.length };
+}
+
+export async function clientFindChildNode(
+  parentId: string | null,
+  type: string,
+  name: string
+): Promise<LibraryNode | null> {
+  const allNodes = (await runTx('nodes', 'readonly', (stores) => reqToPromise(stores.nodes.getAll()))) as StoredNode[];
+  const lowerName = name.trim().toLowerCase();
+  const match = allNodes.find(
+    n => (n.parent_id ?? null) === (parentId ?? null) && n.type === type && n.name.trim().toLowerCase() === lowerName
+  );
+  if (!match) return null;
+  return {
+    id: match.id,
+    parent_id: match.parent_id,
+    type: match.type,
+    name: match.name,
+    sort_order: match.sort_order,
+    cover_url: match.cover_url,
+    category: match.category,
+    children: [],
+    tracks: [],
+  };
 }

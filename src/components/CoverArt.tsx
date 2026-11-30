@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Disc, User, Music, ListMusic } from 'lucide-react';
+import { Disc, User, Music, ListMusic, Sliders } from 'lucide-react';
 import Avatar from 'boring-avatars';
 
 export type FunkyVariant = 'bauhaus' | 'ring' | 'sunset' | 'pixel' | 'marble' | 'beam';
@@ -539,6 +539,38 @@ export const CoverArt: React.FC<CoverArtProps> = ({
   // Every folder thumbnail is guaranteed unique: combines folder name, unique folder ID, and user browser fingerprint
   const uniqueAvatarSeed = [baseSeed, folderKey, userSalt].filter(Boolean).join(':::');
   const borderRadius = rounded === 'full' ? '50%' : `${rounded}px`;
+
+  // System Folder special icon rendering
+  if (id === 'system' || (isFolder && baseSeed.toLowerCase() === 'system')) {
+    const iconSize = Math.max(10, Math.round(size * 0.52));
+    return (
+      <div
+        className={`cover-art-wrapper system-folder-icon ${className}`}
+        title="System Folder"
+        style={{
+          width: size,
+          height: size,
+          minWidth: size,
+          minHeight: size,
+          borderRadius,
+          position: 'relative',
+          overflow: 'hidden',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'linear-gradient(135deg, #1e2029 0%, #0d0e12 100%)',
+          border: '1px solid rgba(255, 255, 255, 0.16)',
+          boxShadow: size >= 40 ? '0 4px 14px rgba(0, 0, 0, 0.6)' : '0 1px 4px rgba(0, 0, 0, 0.3)',
+          flexShrink: 0,
+          color: '#38bdf8',
+          ...style,
+        }}
+      >
+        <Sliders size={iconSize} strokeWidth={2.2} />
+      </div>
+    );
+  }
+
   // Folders always prioritize text-generated thumbnails (never taken over by child album or track covers)
   const hasValidImage = isFolder ? false : (!!src && !loadFailed && src.trim() !== '' && src !== '—');
 

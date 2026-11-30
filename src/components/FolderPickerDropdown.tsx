@@ -1,8 +1,9 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import type { LibraryNode } from '../types';
+import { isSystemNode } from '../types';
 import { getAllNodes } from '../utils';
 import { CoverArt } from './CoverArt';
-import { Folder, Search, ChevronDown, Check, FolderRoot } from 'lucide-react';
+import { Folder, Search, ChevronDown, Check, FolderRoot, Sliders } from 'lucide-react';
 
 interface Props {
   selectedFolderId: string | null;
@@ -70,8 +71,43 @@ export const FolderPickerDropdown: React.FC<Props> = ({
   const filteredContainers = useMemo(() => {
     if (!search.trim()) return allContainers;
     const q = search.toLowerCase();
-    return allContainers.filter(c => c.name.toLowerCase().includes(q));
+    return allContainers.filter(c => 
+      c.name.toLowerCase().includes(q) || 
+      (c.category && c.category.toLowerCase().includes(q))
+    );
   }, [allContainers, search]);
+
+  // Uncategorized folders ('' key) come first with no header, then named categories (Discord-style).
+  const { categorizedContainers, hasCategories } = useMemo(() => {
+    const catMap = new Map<string, LibraryNode[]>();
+    let foundAnyCategory = false;
+
+    for (const c of filteredContainers) {
+      if (isSystemNode(c.id)) continue; // system items are never move/import destinations
+      const cat = c.category && c.category.trim() ? c.category.trim() : '';
+      if (cat) foundAnyCategory = true;
+      if (!catMap.has(cat)) {
+        catMap.set(cat, []);
+      }
+      catMap.get(cat)!.push(c);
+    }
+
+    const sortedCats = Array.from(catMap.keys()).sort((a, b) => {
+      if (a === '') return -1;
+      if (b === '') return 1;
+      return a.localeCompare(b);
+    });
+
+    const groups = sortedCats.map(cat => ({
+      category: cat,
+      nodes: catMap.get(cat)!,
+    }));
+
+    return {
+      categorizedContainers: groups,
+      hasCategories: foundAnyCategory,
+    };
+  }, [filteredContainers]);
 
   return (
     <div className="folder-picker-dropdown" ref={containerRef} style={{ position: 'relative', width: '100%' }}>
@@ -210,53 +246,84 @@ export const FolderPickerDropdown: React.FC<Props> = ({
               </button>
             )}
 
-            {filteredContainers.length === 0 ? (
+            {categorizedContainers.length === 0 ? (
               <div style={{ padding: '12px 8px', fontSize: 11, color: 'var(--mu)', textAlign: 'center' }}>
                 No folders found
               </div>
             ) : (
-              filteredContainers.map(c => {
-                const isSelected = selectedFolderId === c.id;
+              categorizedContainers.map(group => {
                 return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`folder-picker-option ${isSelected ? 'selected' : ''}`}
-                    onClick={() => {
-                      onSelectFolder(c.id);
-                      setIsOpen(false);
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '5px 8px',
-                      borderRadius: 4,
-                      background: isSelected ? 'rgba(99, 102, 241, 0.2)' : 'transparent',
-                      border: 'none',
-                      color: isSelected ? '#c7d2fe' : '#e4e4e7',
-                      fontSize: 12,
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
-                      <CoverArt
-                        id={c.id}
-                        src={c.cover_url || null}
-                        alt={c.name}
-                        size={16}
-                        type="folder"
-                        seed={c.name}
-                        rounded={3}
-                      />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {c.name}
-                      </span>
-                    </div>
-                    {isSelected && <Check size={13} style={{ color: '#818cf8', flexShrink: 0 }} />}
-                  </button>
+                  <div key={group.category || '__uncategorized'} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    {hasCategories && group.category && (
+                      <div
+                        style={{
+                          padding: '6px 8px 2px',
+                          fontSize: 10,
+                          fontWeight: 700,
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.05em',
+                          color: 'var(--mu)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          borderTop: '1px solid rgba(255, 255, 255, 0.05)',
+                          marginTop: 4,
+                        }}
+                      >
+                        <span>{group.category}</span>
+                        <span style={{ fontSize: 9, opacity: 0.6 }}>{group.nodes.length}</span>
+                      </div>
+                    )}
+                    {group.nodes.map(c => {
+                      const isSelected = selectedFolderId === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          className={`folder-picker-option ${isSelected ? 'selected' : ''}`}
+                          onClick={() => {
+                            onSelectFolder(c.id);
+                            setIsOpen(false);
+                          }}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            padding: '5px 8px',
+                            borderRadius: 4,
+                            background: isSelected ? 'rgba(99, 102, 241, 0.2)' : 'transparent',
+                            border: 'none',
+                            color: isSelected ? '#c7d2fe' : '#e4e4e7',
+                            fontSize: 12,
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
+                            <CoverArt
+                              id={c.id}
+                              src={c.cover_url || null}
+                              alt={c.name}
+                              size={16}
+                              type="folder"
+                              seed={c.name}
+                              rounded={3}
+                            />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {c.name}
+                            </span>
+                            {c.category && (
+                              <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: 'rgba(255, 255, 255, 0.06)', color: 'var(--mu)' }}>
+                                {c.category}
+                              </span>
+                            )}
+                          </div>
+                          {isSelected && <Check size={13} style={{ color: '#818cf8', flexShrink: 0 }} />}
+                        </button>
+                      );
+                    })}
+                  </div>
                 );
               })
             )}

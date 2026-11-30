@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import type { LibraryNode } from '../types';
 import { createNode } from '../api';
 import { CoverArt, getDiceBearUrl } from './CoverArt';
@@ -12,6 +12,9 @@ interface Props {
   currentNode: LibraryNode | null;
   allTreeNodes: LibraryNode[];
   onCreated: (newNodeId: string) => void;
+  initialCategory?: string;
+  /** User-created categories (there are no built-in defaults). */
+  availableCategories?: string[];
 }
 
 export const NewContainerModal: React.FC<Props> = ({
@@ -19,24 +22,40 @@ export const NewContainerModal: React.FC<Props> = ({
   onClose,
   currentNode,
   allTreeNodes,
+  availableCategories,
   onCreated,
+  initialCategory,
 }) => {
   const [parentId, setParentId] = useState<string | null>(null);
   const [name, setName] = useState('');
+  const [category, setCategory] = useState('');
   const [coverUrl, setCoverUrl] = useState('');
   const [variant, setVariant] = useState<FunkyVariant | 'auto'>('auto');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const existingCategories = useMemo(() => {
+    const set = new Set<string>(availableCategories || []);
+    const collect = (nodes: LibraryNode[]) => {
+      for (const n of nodes) {
+        if (n.category && n.category.trim()) set.add(n.category.trim());
+        if (n.children) collect(n.children);
+      }
+    };
+    collect(allTreeNodes);
+    return Array.from(set);
+  }, [allTreeNodes, availableCategories]);
+
   useEffect(() => {
     if (isOpen) {
       setParentId(currentNode?.id || null);
       setName('');
+      setCategory(initialCategory || currentNode?.category || '');
       setCoverUrl('');
       setVariant('auto');
       setError(null);
     }
-  }, [isOpen, currentNode]);
+  }, [isOpen, currentNode, initialCategory]);
 
   if (!isOpen) return null;
 
@@ -54,6 +73,7 @@ export const NewContainerModal: React.FC<Props> = ({
         type: 'Folder',
         name: name.trim(),
         cover_url: coverUrl.trim() || undefined,
+        category: category.trim() || undefined,
       });
       onCreated(res.id);
       onClose();
@@ -170,6 +190,58 @@ export const NewContainerModal: React.FC<Props> = ({
                 )}
               </div>
             </div>
+          </div>
+
+          {/* Category Input (Sections folder in library drawer & selectors) */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: 12, color: 'var(--mu)' }}>Category (sections folder in library drawer &amp; selectors)</span>
+              {category && (
+                <button
+                  type="button"
+                  onClick={() => setCategory('')}
+                  style={{ background: 'transparent', border: 'none', color: '#f87171', fontSize: 10, cursor: 'pointer', padding: 0 }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <input
+              type="text"
+              list="new-crate-categories-list"
+              placeholder="Category name (optional)"
+              value={category}
+              onChange={e => setCategory(e.target.value)}
+              style={{ width: '100%', fontSize: 12, padding: '6px 8px' }}
+            />
+            <datalist id="new-crate-categories-list">
+              {existingCategories.map(cat => (
+                <option key={cat} value={cat} />
+              ))}
+            </datalist>
+            {existingCategories.length > 0 && (
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                {existingCategories.map(cat => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategory(cat)}
+                    style={{
+                      fontSize: 10,
+                      padding: '2px 7px',
+                      borderRadius: 4,
+                      border: '1px solid',
+                      borderColor: category === cat ? 'rgba(56, 189, 248, 0.4)' : 'rgba(255, 255, 255, 0.1)',
+                      background: category === cat ? 'rgba(56, 189, 248, 0.15)' : 'rgba(255, 255, 255, 0.04)',
+                      color: category === cat ? '#38bdf8' : 'var(--mu)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Custom Parent Folder Picker Submenu */}

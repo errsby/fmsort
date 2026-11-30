@@ -8,6 +8,7 @@ export interface SeedData {
     name: string;
     sort_order: number;
     cover_url?: string;
+    category?: string;
   }[];
   tracks: {
     id: number;

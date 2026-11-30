@@ -1,5 +1,16 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react';
-import type { LibraryNode, Track, ColumnDef, ColumnKey, ClipboardState, DeezerSession } from './types';
+import {
+  SYSTEM_RECENTLY_PLAYED_ID,
+  SYSTEM_FOLDER_ID,
+  SYSTEM_ITEM_IDS,
+  isSystemNode,
+  type LibraryNode,
+  type Track,
+  type ColumnDef,
+  type ColumnKey,
+  type ClipboardState,
+  type DeezerSession,
+} from './types';
 import {
   fetchTree,
   deleteTracksBatch,
@@ -13,6 +24,8 @@ import {
   fetchDiscogsArtwork,
   enrichAllIsrcs,
   importUniversalRelease,
+  importSingleTrack,
+  importArtistContainer,
   importArtistDiscography,
   fetchArtistProfile,
   fetchSettings,
@@ -20,6 +33,15 @@ import {
   toggleAlbumsCompleted,
   pasteItems,
   linkDeezerArl,
+  fetchDiscoverArtistDetails,
+  fetchDiscoverAlbumDetails,
+  discoverAlbumToNode,
+  discoverArtistToNode,
+  deduplicateAlbum,
+  syncAlbumTracklist,
+  searchDiscover,
+  syncDeezerRecentlyPlayed,
+  clientEnsureSystemItems,
   type SuggestedProject,
   type ArtistProfileData,
 } from './api';
@@ -35,20 +57,19 @@ import {
 } from './utils';
 
 import { HybridSearchModal } from './components/HybridSearchModal';
-import { TuneMyMusicImportModal } from './components/TuneMyMusicImportModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { CommandPaletteModal, type DiscoverItem } from './components/CommandPaletteModal';
 import { TrackEditDrawer } from './components/TrackEditDrawer';
+import { ShareModal, type ShareTarget } from './components/ShareModal';
 import { NewContainerModal } from './components/NewContainerModal';
 import { NewTrackModal } from './components/NewTrackModal';
 import { MoveTracksModal } from './components/MoveTracksModal';
 import { NodeEditModal } from './components/NodeEditModal';
 import { BackupModal } from './components/BackupModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type AppCustomSettings } from './components/SettingsModal';
 import { CoverArt, getFunkyPalette } from './components/CoverArt';
 import { ContextMenu } from './components/ContextMenu';
 import type { ContextMenuState } from './components/ContextMenu';
-import { ArtistProjectsSuggestions } from './components/ArtistProjectsSuggestions';
 import { ArtistProfileHeader } from './components/ArtistProfileHeader';
 import { FloatingMediaDrawer } from './components/FloatingMediaDrawer';
 import { playerService, type PlayerState } from './services/playerService';
@@ -77,6 +98,7 @@ import {
   FileText,
   FolderInput,
   Copy,
+  Share2,
   Pin,
   Edit3,
   Trash2,
@@ -88,9 +110,14 @@ import {
   Play,
   Pause,
   Loader2,
+  Compass,
+  FolderTree,
+  Tag,
+  Sliders,
 } from 'lucide-react';
 
 const COLUMNS: ColumnDef[] = [
+  { key: 'track_no', label: '#', isMono: true },
   { key: 'title', label: 'Title' },
   { key: 'artist', label: 'Artist' },
   { key: 'album', label: 'Album' },
@@ -106,6 +133,7 @@ const COLUMNS: ColumnDef[] = [
 ];
 
 const DEFAULT_VISIBILITY: Record<ColumnKey, boolean> = {
+  track_no: true,
   title: true,
   artist: true,
   album: true,
@@ -188,15 +216,38 @@ interface NavMenuSavedState {
   position: { x: number; y: number } | null;
   width: number;
   height: number;
+  dockSide?: 'floating' | 'left' | 'right';
 }
 
 const getInitialNavMenuState = (): NavMenuSavedState => {
   try {
     const saved = localStorage.getItem('fmsort_nav_menu_state');
+    const savedDock = localStorage.getItem('fmsort_lib_dock_side');
+    const dockSide: 'floating' | 'left' | 'right' =
+      savedDock === 'left' || savedDock === 'right' || savedDock === 'floating'
+        ? savedDock
+        : 'floating';
+
+    const savedDockedWidth = localStorage.getItem('fmsort_docked_sidebar_width');
+    const parsedDockedW = savedDockedWidth ? parseInt(savedDockedWidth, 10) : NaN;
+    const isDocked = dockSide === 'left' || dockSide === 'right';
+
     if (saved) {
       const parsed = JSON.parse(saved);
+      const effectiveDockSide: 'floating' | 'left' | 'right' =
+        parsed.dockSide === 'left' || parsed.dockSide === 'right' || parsed.dockSide === 'floating'
+          ? parsed.dockSide
+          : dockSide;
+
+      let width = 340;
+      if ((effectiveDockSide === 'left' || effectiveDockSide === 'right') && !isNaN(parsedDockedW) && parsedDockedW >= 200 && parsedDockedW <= 900) {
+        width = parsedDockedW;
+      } else if (typeof parsed.width === 'number' && parsed.width >= 200 && parsed.width <= 900) {
+        width = parsed.width;
+      }
+
       return {
-        isOpen: Boolean(parsed.isOpen),
+        isOpen: parsed.isOpen !== undefined ? Boolean(parsed.isOpen) : (effectiveDockSide === 'left' || effectiveDockSide === 'right'),
         isPinned: Boolean(parsed.isPinned),
         position:
           parsed.position &&
@@ -206,8 +257,19 @@ const getInitialNavMenuState = (): NavMenuSavedState => {
           !isNaN(parsed.position.y)
             ? { x: parsed.position.x, y: parsed.position.y }
             : null,
-        width: typeof parsed.width === 'number' && parsed.width >= 300 && parsed.width <= 900 ? parsed.width : 360,
-        height: typeof parsed.height === 'number' && parsed.height >= 260 && parsed.height <= 1200 ? parsed.height : 480,
+        width,
+        height: typeof parsed.height === 'number' && parsed.height >= 200 && parsed.height <= 1200 ? parsed.height : 480,
+        dockSide: effectiveDockSide,
+      };
+    } else if (isDocked) {
+      const width = !isNaN(parsedDockedW) && parsedDockedW >= 200 && parsedDockedW <= 900 ? parsedDockedW : 340;
+      return {
+        isOpen: true,
+        isPinned: false,
+        position: null,
+        width,
+        height: 480,
+        dockSide,
       };
     }
   } catch {}
@@ -215,8 +277,9 @@ const getInitialNavMenuState = (): NavMenuSavedState => {
     isOpen: false,
     isPinned: false,
     position: null,
-    width: 360,
+    width: 340,
     height: 480,
+    dockSide: 'floating',
   };
 };
 
@@ -253,24 +316,6 @@ export const App: React.FC = () => {
     alignLeft: false,
   });
 
-  // Real Sidebar Docking Mode ('floating' | 'left' | 'right')
-  const [libDockSide, setLibDockSide] = useState<'floating' | 'left' | 'right'>(() => {
-    try {
-      const saved = localStorage.getItem('fmsort_lib_dock_side');
-      if (saved === 'left' || saved === 'right' || saved === 'floating') return saved;
-    } catch {}
-    return 'floating';
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('fmsort_lib_dock_side', libDockSide);
-    } catch {}
-  }, [libDockSide]);
-
-  // Visual edge snap indicator when dragging library drawer
-  const [snapGhostSide, setSnapGhostSide] = useState<'left' | 'right' | null>(null);
-
   // Detached-but-connected Library Window & Workspace Drawer (Independently Movable & Resizable)
   const initialNavMenuStateRef = useRef<NavMenuSavedState>(getInitialNavMenuState());
   const [treeDropdownOpen, setTreeDropdownOpen] = useState<boolean>(initialNavMenuStateRef.current.isOpen);
@@ -284,6 +329,34 @@ export const App: React.FC = () => {
   const [menuWidth, setMenuWidth] = useState<number>(initialNavMenuStateRef.current.width);
   const [menuHeight, setMenuHeight] = useState<number>(initialNavMenuStateRef.current.height);
   const dropdownContainerRef = useRef<HTMLDivElement>(null);
+
+  // Real Sidebar Docking Mode ('floating' | 'left' | 'right')
+  const [libDockSide, setLibDockSide] = useState<'floating' | 'left' | 'right'>(() => {
+    try {
+      const saved = localStorage.getItem('fmsort_lib_dock_side');
+      if (saved === 'left' || saved === 'right' || saved === 'floating') return saved;
+      if (initialNavMenuStateRef.current.dockSide) return initialNavMenuStateRef.current.dockSide;
+    } catch {}
+    return 'floating';
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('fmsort_lib_dock_side', libDockSide);
+    } catch {}
+  }, [libDockSide]);
+
+  // Persist docked sidebar width separately for immediate restoration
+  useEffect(() => {
+    if (libDockSide === 'left' || libDockSide === 'right') {
+      try {
+        localStorage.setItem('fmsort_docked_sidebar_width', String(menuWidth));
+      } catch {}
+    }
+  }, [menuWidth, libDockSide]);
+
+  // Visual edge snap indicator when dragging library drawer
+  const [snapGhostSide, setSnapGhostSide] = useState<'left' | 'right' | null>(null);
 
   // Independent Workspace Drawer Position
   const [wsDrawerPosition, setWsDrawerPosition] = useState<{ x: number; y: number } | null>(() => {
@@ -318,7 +391,7 @@ export const App: React.FC = () => {
     } catch {}
   }, [wsDrawerPosition]);
 
-  // Save library window state across page closes and reloads
+  // Save library window & docked sidebar state across page closes and reloads
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -329,16 +402,23 @@ export const App: React.FC = () => {
           position: menuPosition,
           width: menuWidth,
           height: menuHeight,
+          dockSide: libDockSide,
         })
       );
     } catch (e) {
       console.warn('Could not save nav menu state to localStorage', e);
     }
-  }, [treeDropdownOpen, isMenuPinned, menuPosition, menuWidth, menuHeight]);
+  }, [treeDropdownOpen, isMenuPinned, menuPosition, menuWidth, menuHeight, libDockSide]);
 
   // Re-clamp library window and workspace drawer on window resize
   useEffect(() => {
     const handleWindowResize = () => {
+      if (treeDropdownOpen && (libDockSide === 'left' || libDockSide === 'right')) {
+        const maxAllowedW = Math.max(220, Math.min(500, window.innerWidth - 380));
+        if (menuWidth > maxAllowedW) {
+          setMenuWidth(Math.round(maxAllowedW));
+        }
+      }
       if (menuPosition) {
         const clamped = clampMenuCoordinates(menuPosition.x, menuPosition.y, menuWidth, menuHeight);
         if (clamped.x !== menuPosition.x || clamped.y !== menuPosition.y) {
@@ -360,7 +440,7 @@ export const App: React.FC = () => {
     handleWindowResize();
     window.addEventListener('resize', handleWindowResize);
     return () => window.removeEventListener('resize', handleWindowResize);
-  }, [menuPosition, menuWidth, menuHeight, wsDrawerPosition]);
+  }, [menuPosition, menuWidth, menuHeight, wsDrawerPosition, treeDropdownOpen, libDockSide]);
 
   // "Select Multiple" Mode state
   const [selectMultipleMode, setSelectMultipleMode] = useState(false);
@@ -400,6 +480,49 @@ export const App: React.FC = () => {
       return [];
     }
   });
+
+  // Category System State (Sections folders across library drawer & selectors)
+  const [customCategories, setCustomCategories] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('fmsort_custom_categories');
+      let list: string[] = saved ? JSON.parse(saved) : [];
+      // One-time cleanup: older builds persisted 4 built-in default categories.
+      // Categories are now user-created only, so strip those legacy defaults once.
+      if (!localStorage.getItem('fmsort_categories_v2')) {
+        const legacyDefaults = ['Playlists', 'Genres', 'Collections', 'Archive'];
+        list = list.filter(c => !legacyDefaults.includes(c));
+        localStorage.setItem('fmsort_custom_categories', JSON.stringify(list));
+        localStorage.setItem('fmsort_categories_v2', '1');
+      }
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = localStorage.getItem('fmsort_collapsed_categories');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const [isSectionByCategory, setIsSectionByCategory] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('fmsort_section_by_category');
+      return saved !== null ? JSON.parse(saved) : true;
+    } catch {
+      return true;
+    }
+  });
+
+  const [dragOverCategory, setDragOverCategory] = useState<string | null>(null);
+  const [isDragOverUncategorized, setIsDragOverUncategorized] = useState(false);
+  const [renamingCategory, setRenamingCategory] = useState<string | null>(null);
+  const [categoryRenameDraft, setCategoryRenameDraft] = useState('');
+  const [newContainerInitialCategory, setNewContainerInitialCategory] = useState<string | undefined>(undefined);
   const [clipboard, setClipboard] = useState<ClipboardState | null>(() => {
     try {
       const saved = sessionStorage.getItem('fmsort_clipboard');
@@ -444,23 +567,40 @@ export const App: React.FC = () => {
       localStorage.setItem('fmsort_collapsed_sections', JSON.stringify(collapsedSections));
     } catch {}
   }, [collapsedSections]);
+  const [loadingAlbumIds, setLoadingAlbumIds] = useState<Set<string>>(new Set());
   const [selectedTrackIds, setSelectedTrackIds] = useState<Set<number>>(new Set());
   const [visibleColumns, setVisibleColumns] = useState<Record<ColumnKey, boolean>>(() => {
     try {
       const saved = localStorage.getItem('fmsort_cols');
-      return saved ? JSON.parse(saved) : DEFAULT_VISIBILITY;
+      return saved ? { ...DEFAULT_VISIBILITY, ...JSON.parse(saved) } : DEFAULT_VISIBILITY;
     } catch {
       return DEFAULT_VISIBILITY;
     }
   });
   const [sortConfig, setSortConfig] = useState<{ key: ColumnKey; direction: 'asc' | 'desc' } | null>(null);
   const [filterText, setFilterText] = useState('');
+  const [isScrolled, setIsScrolled] = useState(false);
   const [activeTrack, setActiveTrack] = useState<Track | null>(null);
 
   // Modals state
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [tuneImportOpen, setTuneImportOpen] = useState(false);
-  const [tuneImportTargetNode, setTuneImportTargetNode] = useState<LibraryNode | null>(null);
+  // Track if library sidebar was displaced from right to left by music search sidebar
+  const displacedLibDockSideRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (importModalOpen) {
+      if (libDockSide === 'right') {
+        displacedLibDockSideRef.current = true;
+        setLibDockSide('left');
+      }
+    } else {
+      if (displacedLibDockSideRef.current) {
+        displacedLibDockSideRef.current = false;
+        setLibDockSide('right');
+      }
+    }
+  }, [importModalOpen]);
+
   const [searchInitialQuery, setSearchInitialQuery] = useState<string>('');
   const [searchInitialTargetNodeId, setSearchInitialTargetNodeId] = useState<string>('');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -488,6 +628,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (deezerSession?.arl) {
       playerService.setArl(deezerSession.arl);
+    } else {
+      playerService.setArl('');
     }
   }, [deezerSession]);
 
@@ -561,6 +703,50 @@ export const App: React.FC = () => {
     }
   });
 
+  // Custom Interface & Behavior Settings
+  const [appSettings, setAppSettings] = useState<AppCustomSettings>(() => {
+    try {
+      return {
+        lockFloatingElements: localStorage.getItem('fmsort_lock_floating') === 'true',
+        disableWorkspaces: localStorage.getItem('fmsort_disable_workspaces') === 'true',
+        disableMusicPreviews: localStorage.getItem('fmsort_disable_previews') === 'true',
+        disableDiscovery: localStorage.getItem('fmsort_disable_discovery') === 'true',
+        disableContextMenu: localStorage.getItem('fmsort_disable_context_menu') === 'true',
+        hideAlwaysOnUI: localStorage.getItem('fmsort_hide_always_on_ui') === 'true',
+        syncDeezerRecentlyPlayed: localStorage.getItem('fmsort_sync_deezer_recently_played') === 'true',
+      };
+    } catch {
+      return {
+        lockFloatingElements: false,
+        disableWorkspaces: false,
+        disableMusicPreviews: false,
+        disableDiscovery: false,
+        disableContextMenu: false,
+        hideAlwaysOnUI: false,
+        syncDeezerRecentlyPlayed: false,
+      };
+    }
+  });
+
+  const handleUpdateAppSetting = useCallback(<K extends keyof AppCustomSettings>(key: K, val: AppCustomSettings[K]) => {
+    setAppSettings(prev => {
+      const next = { ...prev, [key]: val };
+      try {
+        const keyMap: Record<keyof AppCustomSettings, string> = {
+          lockFloatingElements: 'fmsort_lock_floating',
+          disableWorkspaces: 'fmsort_disable_workspaces',
+          disableMusicPreviews: 'fmsort_disable_previews',
+          disableDiscovery: 'fmsort_disable_discovery',
+          disableContextMenu: 'fmsort_disable_context_menu',
+          hideAlwaysOnUI: 'fmsort_hide_always_on_ui',
+          syncDeezerRecentlyPlayed: 'fmsort_sync_deezer_recently_played',
+        };
+        localStorage.setItem(keyMap[key], String(val));
+      } catch {}
+      return next;
+    });
+  }, []);
+
   // PWA Install State & Event Handlers
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [isAppInstalled, setIsAppInstalled] = useState<boolean>(() => {
@@ -612,11 +798,37 @@ export const App: React.FC = () => {
   const [addMusicMenuOpen, setAddMusicMenuOpen] = useState(false);
   const [heroBackdrop, setHeroBackdrop] = useState<string | null>(null);
   const [enrichingIsrc, setEnrichingIsrc] = useState(false);
+  const [syncingTracklist, setSyncingTracklist] = useState(false);
+  const [deduplicatingAlbumState, setDeduplicatingAlbumState] = useState(false);
   const [artistProfile, setArtistProfile] = useState<ArtistProfileData | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [artistInfoExpanded, setArtistInfoExpanded] = useState(false);
-  const [showArtistSuggestions, setShowArtistSuggestions] = useState(false);
+  const [discoverNode, setDiscoverNode] = useState<LibraryNode | null>(null);
+  const [savingDiscover, setSavingDiscover] = useState(false);
   const filterInputRef = useRef<HTMLInputElement>(null);
+
+  // Streaming platform share modal
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [isSyncingHistory, setIsSyncingHistory] = useState(false);
+
+  const handleOpenShare = (target: ShareTarget) => {
+    setShareTarget(target);
+    setShareModalOpen(true);
+  };
+
+  const handleOpenShareTrack = (track: Track) => {
+    handleOpenShare({
+      type: 'track',
+      title: track.t,
+      artist: track.a,
+      album: track.al,
+      isrc: track.isrc,
+      mb: track.mb,
+      cover_url: track.cover_url,
+      year: track.y,
+    });
+  };
 
   // Custom Context Menu State
   const [contextMenu, setContextMenu] = useState<ContextMenuState>({
@@ -690,12 +902,32 @@ export const App: React.FC = () => {
   const slashTapTimeoutRef = useRef<any>(null);
   const lastSlashTapTimeRef = useRef<number>(0);
   const addMusicRef = useRef<HTMLDivElement>(null);
+  const [isMcActive, setIsMcActive] = useState(false);
+  const [mcWidth, setMcWidth] = useState(0);
   const columnMenuRef = useRef<HTMLTableHeaderCellElement>(null);
   const lastSelectedNodeIdRef = useRef<string | null>(null);
   const lastSelectedTrackIdRef = useRef<number | null>(null);
 
   const selectNode = (node: LibraryNode, pushHistory = true) => {
     setActiveNodeId(node.id);
+    if (node.id.startsWith('discover:album:') && (!node.tracks || node.tracks.length === 0)) {
+      const albumId = node.id.replace('discover:album:', '');
+      fetchDiscoverAlbumDetails(albumId).then(details => {
+        if (details) {
+          const loadedNode = discoverAlbumToNode(details);
+          setDiscoverNode(prev => {
+            if (prev && prev.id.startsWith('discover:artist:')) {
+              return {
+                ...prev,
+                children: prev.children.map(c => (c.id === node.id ? loadedNode : c)),
+              };
+            }
+            return loadedNode;
+          });
+        }
+      });
+    }
+
     const path = findNodePath(tree, node.id) || [];
     setOpenNodes(prev => {
       const next = { ...prev };
@@ -705,7 +937,7 @@ export const App: React.FC = () => {
     setSelectedTrackIds(new Set());
     setSelectedNodeIds(new Set([node.id]));
     lastSelectedNodeIdRef.current = node.id;
-    if (!isMenuPinnedRef.current) {
+    if (!isMenuPinnedRef.current && libDockSide === 'floating') {
       setTreeDropdownOpen(false);
     }
 
@@ -734,13 +966,29 @@ export const App: React.FC = () => {
     if (!activeNodeId) {
       return tree.length > 0 ? tree[0] : null;
     }
+    if (activeNodeId.startsWith('discover:')) {
+      if (discoverNode && discoverNode.id === activeNodeId) {
+        return discoverNode;
+      }
+      if (discoverNode && discoverNode.children) {
+        const child = discoverNode.children.find(c => c.id === activeNodeId);
+        if (child) return child;
+      }
+      return discoverNode;
+    }
     return findNodeById(tree, activeNodeId) || (tree.length > 0 ? tree[0] : null);
-  }, [tree, activeNodeId]);
+  }, [tree, activeNodeId, discoverNode]);
 
   const activePath = useMemo(() => {
     if (!activeNode) return [];
+    if (activeNode.id.startsWith('discover:')) {
+      if (discoverNode && discoverNode.id !== activeNode.id) {
+        return [discoverNode, activeNode];
+      }
+      return [activeNode];
+    }
     return findNodePath(tree, activeNode.id) || [];
-  }, [tree, activeNode]);
+  }, [tree, activeNode, discoverNode]);
 
   const activeFlatTracks = useMemo(() => {
     if (!activeNode) return [];
@@ -867,24 +1115,99 @@ export const App: React.FC = () => {
     return filterRec(tree);
   }, [tree, menuSearch]);
 
-  // Navigation menu nodes: Pinned folders appear atop all other folders in user's pinned order
+  // System items (Recently Played, …) rendered in a fixed strip above everything else
+  // in the drawer, Discord-style. They are never part of categories or the pinned list.
+  const systemNavNodes = useMemo(() => {
+    const q = menuSearch.trim().toLowerCase();
+    return SYSTEM_ITEM_IDS
+      .map(id => findNodeById(tree, id))
+      .filter((n): n is LibraryNode => !!n && (!q || n.name.toLowerCase().includes(q)));
+  }, [tree, menuSearch]);
+
+  // Navigation menu nodes in visual order: system items, user-pinned folders, then unpinned root folders.
+  // (The legacy 'system' root folder is hidden entirely.)
   const displayedNavNodes = useMemo(() => {
     const baseNodes = menuSearch.trim() ? filteredMenuNodes : tree;
-    if (pinnedCrateIds.length === 0) return baseNodes;
 
-    const pinnedSet = new Set(pinnedCrateIds);
     const pinnedList: LibraryNode[] = [];
-
-    // Collect all pinned folders in their pinned order
     pinnedCrateIds.forEach(id => {
+      if (isSystemNode(id)) return;
       const found = findNodeById(baseNodes, id);
-      if (found) pinnedList.push(found);
+      if (found && !pinnedList.some(p => p.id === found.id)) {
+        pinnedList.push(found);
+      }
     });
 
-    // Unpinned root folders
-    const unpinnedList = baseNodes.filter(n => !pinnedSet.has(n.id));
-    return [...pinnedList, ...unpinnedList];
-  }, [tree, filteredMenuNodes, menuSearch, pinnedCrateIds]);
+    const pinnedSet = new Set(pinnedList.map(p => p.id));
+    const unpinnedList = baseNodes.filter(n => !pinnedSet.has(n.id) && !isSystemNode(n.id));
+    return [...systemNavNodes, ...pinnedList, ...unpinnedList];
+  }, [tree, filteredMenuNodes, menuSearch, pinnedCrateIds, systemNavNodes]);
+
+  // Separate pinned vs unpinned (non-system) nodes for categorized library drawer sections
+  const { pinnedNavNodes, unpinnedNavNodes } = useMemo(() => {
+    const pinned: LibraryNode[] = [];
+    pinnedCrateIds.forEach(id => {
+      if (isSystemNode(id)) return;
+      const found = findNodeById(displayedNavNodes, id);
+      if (found && !pinned.some(p => p.id === found.id)) pinned.push(found);
+    });
+    const pinnedSet = new Set(pinned.map(p => p.id));
+    const unpinned = displayedNavNodes.filter(n => !pinnedSet.has(n.id) && !isSystemNode(n.id));
+    return { pinnedNavNodes: pinned, unpinnedNavNodes: unpinned };
+  }, [displayedNavNodes, pinnedCrateIds]);
+
+  // All available categories derived from custom set + existing folders
+  const allAvailableCategories = useMemo(() => {
+    const set = new Set<string>(customCategories);
+    const collect = (nodes: LibraryNode[]) => {
+      for (const n of nodes) {
+        if (n.category && n.category.trim() && !isSystemNode(n.id)) {
+          set.add(n.category.trim());
+        }
+        if (n.children) collect(n.children);
+      }
+    };
+    collect(tree);
+    return Array.from(set);
+  }, [customCategories, tree]);
+
+  // Section folders into Categories for the library drawer. Folders without a category are
+  // listed bare above the category sections (like Discord channels outside any category).
+  const { categorySections, uncategorizedNavNodes } = useMemo(() => {
+    const catMap = new Map<string, LibraryNode[]>();
+    const uncategorized: LibraryNode[] = [];
+
+    // Seed with user-created categories so empty categories still appear
+    for (const cat of customCategories) {
+      if (!catMap.has(cat)) catMap.set(cat, []);
+    }
+
+    for (const n of unpinnedNavNodes) {
+      const cat = n.category?.trim();
+      if (!cat) {
+        uncategorized.push(n);
+        continue;
+      }
+      if (!catMap.has(cat)) catMap.set(cat, []);
+      catMap.get(cat)!.push(n);
+    }
+
+    const isSearching = Boolean(menuSearch.trim());
+    const sections = Array.from(catMap.entries())
+      .filter(([, nodes]) => !isSearching || nodes.length > 0)
+      .sort(([a], [b]) => {
+        // User-created categories keep their creation order; categories only found on nodes go after, A→Z
+        const ia = customCategories.indexOf(a);
+        const ib = customCategories.indexOf(b);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.localeCompare(b);
+      })
+      .map(([category, nodes]) => ({ category, nodes }));
+
+    return { categorySections: sections, uncategorizedNavNodes: uncategorized };
+  }, [unpinnedNavNodes, customCategories, menuSearch]);
 
   // Auto-resize Library Drawer smoothly when new lib items/folders are opened
   useEffect(() => {
@@ -981,6 +1304,7 @@ export const App: React.FC = () => {
 
   const togglePinCrate = (id: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
+    if (isSystemNode(id)) return;
     setPinnedCrateIds(prev => {
       const next = prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id];
       try {
@@ -990,6 +1314,166 @@ export const App: React.FC = () => {
       showToast(next.includes(id) ? `Pinned "${node?.name || 'folder'}" to submenu` : `Unpinned "${node?.name || 'folder'}"`);
       return next;
     });
+  };
+
+  const handleSetNodeCategory = async (node: LibraryNode, category: string | null) => {
+    if (isSystemNode(node.id)) {
+      showToast('System items cannot be assigned a category');
+      return;
+    }
+    try {
+      // Categories section root-level folders, so a nested folder is lifted to the root
+      await updateNode(node.id, category ? { category, parent_id: null } : { category: null });
+      if (category) rememberCategory(category);
+      await loadTree(activeNodeIdRef.current || undefined);
+      showToast(category ? `Moved "${node.name}" to category "${category}"` : `Cleared category for "${node.name}"`);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update folder category');
+    }
+  };
+
+  const handleBatchSetNodeCategory = async (nodes: LibraryNode[], category: string | null) => {
+    const eligible = nodes.filter(n => !isSystemNode(n.id));
+    if (eligible.length === 0) return;
+    try {
+      for (const node of eligible) {
+        await updateNode(node.id, category ? { category, parent_id: null } : { category: null });
+      }
+      if (category) rememberCategory(category);
+      await loadTree(activeNodeIdRef.current || undefined);
+      showToast(category ? `Assigned ${eligible.length} folders to "${category}"` : `Cleared category for ${eligible.length} folders`);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update folder categories');
+    }
+  };
+
+  const persistCustomCategories = (next: string[]) => {
+    try {
+      localStorage.setItem('fmsort_custom_categories', JSON.stringify(next));
+    } catch {}
+  };
+
+  // Make sure a category used on a folder is also in the user's category list (keeps its order stable)
+  const rememberCategory = (name: string) => {
+    setCustomCategories(prev => {
+      if (prev.includes(name)) return prev;
+      const next = [...prev, name];
+      persistCustomCategories(next);
+      return next;
+    });
+  };
+
+  // Drop folders onto a category header (categoryName) or onto the uncategorized area (null)
+  const handleDropOnCategory = async (e: React.DragEvent, categoryName: string | null) => {
+    const nodesToUpdate = getDraggedNodeIds(e).filter(id => !isSystemNode(id));
+    if (nodesToUpdate.length === 0) {
+      clearDragState();
+      return;
+    }
+
+    try {
+      for (const id of nodesToUpdate) {
+        // Categories section root-level folders: lift nested folders to the root when categorizing
+        const node = findNodeById(tree, id);
+        const updates: { category: string | null; parent_id?: null } = { category: categoryName };
+        if (node?.parent_id) updates.parent_id = null;
+        await updateNode(id, updates);
+      }
+      await loadTree(activeNodeIdRef.current || undefined);
+      showToast(
+        categoryName
+          ? `Moved ${nodesToUpdate.length} folder(s) to "${categoryName}"`
+          : `Removed category from ${nodesToUpdate.length} folder(s)`
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update categories');
+    } finally {
+      clearDragState();
+      setSelectedNodeIds(new Set());
+    }
+  };
+
+  const handleAddCategoryPrompt = () => {
+    const name = window.prompt('Enter new category name:');
+    if (!name || !name.trim()) return;
+    const clean = name.trim();
+    if (allAvailableCategories.includes(clean)) {
+      showToast(`Category "${clean}" already exists`);
+      return;
+    }
+    rememberCategory(clean);
+    if (!isSectionByCategory) {
+      setIsSectionByCategory(true);
+      try { localStorage.setItem('fmsort_section_by_category', 'true'); } catch {}
+    }
+    showToast(`Created category "${clean}"`);
+  };
+
+  // Collect every node (any depth) assigned to a category
+  const collectNodesInCategory = (category: string): LibraryNode[] => {
+    const out: LibraryNode[] = [];
+    const walk = (nodes: LibraryNode[]) => {
+      for (const n of nodes) {
+        if (n.category?.trim() === category) out.push(n);
+        if (n.children) walk(n.children);
+      }
+    };
+    walk(tree);
+    return out;
+  };
+
+  const handleRenameCategory = async (oldName: string, rawNewName: string) => {
+    const newName = rawNewName.trim();
+    setRenamingCategory(null);
+    if (!newName || newName === oldName) return;
+    if (allAvailableCategories.includes(newName)) {
+      showToast(`Category "${newName}" already exists`);
+      return;
+    }
+    try {
+      for (const n of collectNodesInCategory(oldName)) {
+        await updateNode(n.id, { category: newName });
+      }
+      setCustomCategories(prev => {
+        const next = prev.includes(oldName) ? prev.map(c => (c === oldName ? newName : c)) : [...prev, newName];
+        persistCustomCategories(next);
+        return next;
+      });
+      setCollapsedCategories(prev => {
+        if (!(oldName in prev)) return prev;
+        const { [oldName]: wasCollapsed, ...rest } = prev;
+        const next = { ...rest, [newName]: Boolean(wasCollapsed) };
+        try { localStorage.setItem('fmsort_collapsed_categories', JSON.stringify(next)); } catch {}
+        return next;
+      });
+      await loadTree(activeNodeIdRef.current || undefined);
+      showToast(`Renamed category "${oldName}" to "${newName}"`);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to rename category');
+    }
+  };
+
+  // Deleting a category only removes the grouping: its folders become uncategorized, nothing is deleted
+  const handleDeleteCategory = async (category: string) => {
+    const members = collectNodesInCategory(category);
+    const msg = members.length > 0
+      ? `Delete category "${category}"? Its ${members.length} folder(s) will be kept and become uncategorized.`
+      : `Delete empty category "${category}"?`;
+    if (!confirm(msg)) return;
+    try {
+      for (const n of members) {
+        await updateNode(n.id, { category: null });
+      }
+      setCustomCategories(prev => {
+        const next = prev.filter(c => c !== category);
+        persistCustomCategories(next);
+        return next;
+      });
+      await loadTree(activeNodeIdRef.current || undefined);
+      showToast(`Deleted category "${category}"`);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to delete category');
+    }
   };
 
   const moveCrateOrder = async (nodeId: string, direction: 'up' | 'down', e: React.MouseEvent) => {
@@ -1069,6 +1553,261 @@ export const App: React.FC = () => {
     }
     window.history.replaceState({ nodeId: ws.nodeId, workspaceId: ws.id }, '', window.location.pathname);
   };
+
+  const findArtistInLibrary = (nodes: LibraryNode[], artistName: string): LibraryNode | null => {
+    if (!artistName || !artistName.trim()) return null;
+    const cleanTarget = artistName.trim().toLowerCase();
+
+    let firstArtistMatch: LibraryNode | null = null;
+    let firstFolderMatch: LibraryNode | null = null;
+
+    const traverse = (items: LibraryNode[]): boolean => {
+      for (const item of items) {
+        if (item.id === SYSTEM_RECENTLY_PLAYED_ID || item.id.startsWith('discover:')) {
+          continue;
+        }
+        const itemName = item.name.trim().toLowerCase();
+        if (itemName === cleanTarget) {
+          if (item.type === 'Artist') {
+            firstArtistMatch = item;
+            return true;
+          } else if (!firstFolderMatch) {
+            firstFolderMatch = item;
+          }
+        }
+        if (item.children && item.children.length > 0) {
+          if (traverse(item.children)) return true;
+        }
+      }
+      return false;
+    };
+
+    traverse(nodes);
+    return firstArtistMatch || firstFolderMatch;
+  };
+
+  const findAlbumInLibrary = (nodes: LibraryNode[], albumName: string, artistName?: string): LibraryNode | null => {
+    if (!albumName || !albumName.trim()) return null;
+    const cleanAlbum = albumName.trim().toLowerCase();
+    const cleanArtist = artistName ? artistName.trim().toLowerCase() : '';
+
+    let exactMatch: LibraryNode | null = null;
+    let titleOnlyMatch: LibraryNode | null = null;
+
+    const traverse = (items: LibraryNode[], parentName = ''): boolean => {
+      for (const item of items) {
+        if (item.id === SYSTEM_RECENTLY_PLAYED_ID || item.id.startsWith('discover:')) {
+          continue;
+        }
+        const itemName = item.name.trim().toLowerCase();
+        if (itemName === cleanAlbum) {
+          const parentMatchesArtist = cleanArtist && parentName && parentName.toLowerCase() === cleanArtist;
+          const tracksMatchArtist = cleanArtist && Boolean(item.tracks?.some(t => t.a && t.a.trim().toLowerCase() === cleanArtist));
+
+          if (parentMatchesArtist || tracksMatchArtist) {
+            exactMatch = item;
+            return true;
+          }
+          if (!titleOnlyMatch) {
+            titleOnlyMatch = item;
+          }
+        }
+        if (item.children && item.children.length > 0) {
+          if (traverse(item.children, item.name)) return true;
+        }
+      }
+      return false;
+    };
+
+    traverse(nodes);
+    return exactMatch || titleOnlyMatch;
+  };
+
+  const handleNavigateToArtist = async (artistName: string) => {
+    if (!artistName || !artistName.trim()) return;
+    const cleanName = artistName.trim();
+
+    // 1. Check user's library first (earliest / first created)
+    const libArtist = findArtistInLibrary(tree, cleanName);
+    if (libArtist) {
+      const existingWs = workspaces.find(ws => ws.nodeId === libArtist.id);
+      if (existingWs) {
+        switchWorkspace(existingWs.id);
+      } else {
+        selectNode(libArtist);
+      }
+      showToast(`Opened "${libArtist.name}" in Library`);
+      return;
+    }
+
+    // 2. Discover mode fallback
+    showToast(`Looking up "${cleanName}" in Discover...`);
+    try {
+      const results = await searchDiscover(cleanName);
+      const matchedArtist =
+        results.artists.find(a => a.name.toLowerCase() === cleanName.toLowerCase()) ||
+        results.artists[0];
+
+      if (!matchedArtist) {
+        showToast(`Artist "${cleanName}" not found in Discover`);
+        return;
+      }
+
+      const details = await fetchDiscoverArtistDetails(matchedArtist.id);
+      if (!details) {
+        showToast(`Failed to load details for "${cleanName}"`);
+        return;
+      }
+      const node = discoverArtistToNode(details);
+      setDiscoverNode(node);
+      selectNode(node);
+      showToast(`Opened "${details.name}" in Discover`);
+    } catch (err) {
+      console.warn('handleNavigateToArtist error:', err);
+      showToast(`Failed to navigate to "${cleanName}"`);
+    }
+  };
+
+  const handleNavigateToAlbum = async (albumName: string, artistName?: string) => {
+    if (!albumName || !albumName.trim()) return;
+    const cleanAlbum = albumName.trim();
+    const cleanArtist = artistName ? artistName.trim() : '';
+
+    // 1. Check user's library first (earliest / first created)
+    const libAlbum = findAlbumInLibrary(tree, cleanAlbum, cleanArtist);
+    if (libAlbum) {
+      const existingWs = workspaces.find(ws => ws.nodeId === libAlbum.id);
+      if (existingWs) {
+        switchWorkspace(existingWs.id);
+      } else {
+        selectNode(libAlbum);
+      }
+      showToast(`Opened "${libAlbum.name}" in Library`);
+      return;
+    }
+
+    // 2. Discover mode fallback
+    const query = cleanArtist ? `${cleanArtist} ${cleanAlbum}` : cleanAlbum;
+    showToast(`Looking up "${cleanAlbum}" in Discover...`);
+    try {
+      const results = await searchDiscover(query);
+      const matchedAlbum =
+        results.albums.find(a => {
+          const titleMatch = a.title.toLowerCase() === cleanAlbum.toLowerCase();
+          if (cleanArtist && a.artist) {
+            return titleMatch && a.artist.toLowerCase() === cleanArtist.toLowerCase();
+          }
+          return titleMatch;
+        }) || results.albums[0];
+
+      if (!matchedAlbum) {
+        showToast(`Album "${cleanAlbum}" not found in Discover`);
+        return;
+      }
+
+      const details = await fetchDiscoverAlbumDetails(matchedAlbum.id);
+      if (!details) {
+        showToast(`Failed to load details for "${cleanAlbum}"`);
+        return;
+      }
+      const node = discoverAlbumToNode(details);
+      setDiscoverNode(node);
+      selectNode(node);
+      showToast(`Opened "${details.title}" in Discover`);
+    } catch (err) {
+      console.warn('handleNavigateToAlbum error:', err);
+      showToast(`Failed to navigate to "${cleanAlbum}"`);
+    }
+  };
+
+  const handleJumpToAlbum = async (track: Track) => {
+    if (!track) return;
+    let albumNode: LibraryNode | null = null;
+    if (track.node_id && track.node_id !== SYSTEM_RECENTLY_PLAYED_ID && !track.node_id.startsWith('discover:')) {
+      albumNode = findNodeById(tree, track.node_id);
+    }
+    if (!albumNode && track.al) {
+      albumNode = findAlbumInLibrary(tree, track.al, track.a);
+    }
+
+    if (albumNode) {
+      const existingWs = workspaces.find(ws => ws.nodeId === albumNode!.id);
+      if (existingWs) {
+        switchWorkspace(existingWs.id);
+        const path = findNodePath(tree, albumNode.id) || [];
+        setOpenNodes(prev => {
+          const next = { ...prev };
+          for (const p of path) next[p.id] = true;
+          return next;
+        });
+        showToast(`Switched to workspace "${albumNode.name}"`);
+      } else {
+        selectNode(albumNode);
+        showToast(`Opened album "${albumNode.name}"`);
+      }
+    } else {
+      await handleNavigateToAlbum(track.al || track.t, track.a);
+    }
+  };
+
+  const handleSyncDeezerRecentlyPlayed = async (): Promise<{ success: boolean; count: number; error?: string; message?: string }> => {
+    if (isSyncingHistory) return { success: false, count: 0, message: 'Sync already in progress' };
+    setIsSyncingHistory(true);
+    showToast('Syncing Deezer recently played history...');
+    try {
+      const res = await syncDeezerRecentlyPlayed(deezerSession?.arl, true);
+      if (res.success) {
+        if (res.count > 0) {
+          showToast(`Recently Played synced (${res.count} tracks)`);
+        } else {
+          showToast(res.message || 'Recently played is up to date (no new tracks)');
+        }
+        await loadTree(activeNodeIdRef.current || undefined);
+        return { success: true, count: res.count, message: res.message };
+      } else {
+        const errMsg = res.error || 'Failed to sync recently played';
+        showToast(errMsg);
+        return { success: false, count: 0, error: errMsg };
+      }
+    } catch (err: any) {
+      console.error('Failed to sync Deezer recently played:', err);
+      const errMsg = err?.message || 'Failed to sync Deezer recently played';
+      showToast(errMsg);
+      return { success: false, count: 0, error: errMsg };
+    } finally {
+      setIsSyncingHistory(false);
+    }
+  };
+
+  // Periodic Deezer Recently Played Sync Loop (45s+ rate limit compliant)
+  useEffect(() => {
+    if (!appSettings.syncDeezerRecentlyPlayed || !deezerSession?.isLinked || !deezerSession?.arl) {
+      return;
+    }
+
+    let isMounted = true;
+    const runSync = async () => {
+      try {
+        const res = await syncDeezerRecentlyPlayed(deezerSession.arl);
+        if (isMounted && res.success) {
+          await loadTree(activeNodeIdRef.current || undefined);
+        }
+      } catch (err: any) {
+        console.warn('[Deezer Recently Played periodic sync warning]', err?.message);
+      }
+    };
+
+    // Initial sync
+    runSync();
+
+    // 90s interval strictly within rate limits
+    const intervalId = setInterval(runSync, 90 * 1000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(intervalId);
+    };
+  }, [appSettings.syncDeezerRecentlyPlayed, deezerSession?.isLinked, deezerSession?.arl]);
 
   const closeWorkspace = (wsId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
@@ -1150,6 +1889,11 @@ export const App: React.FC = () => {
 
     // Switch to target workspace
     switchWorkspace(wsId);
+
+    // 0. Dropped item from music search panel
+    if (await handleSearchItemDrop(e, targetNode)) {
+      return;
+    }
 
     const trackIds = getDraggedTrackIds(e);
     const nodeIds = getDraggedNodeIds(e);
@@ -1274,6 +2018,9 @@ export const App: React.FC = () => {
       libClickCountRef.current.count = 0;
       setMenuPosition(null);
       setLibDockSide('floating');
+      try {
+        localStorage.setItem('fmsort_lib_dock_side', 'floating');
+      } catch {}
     }
   };
 
@@ -1353,10 +2100,16 @@ export const App: React.FC = () => {
         setLibDockSide('left');
         setMenuPosition(null);
         setSnapGhostSide(null);
+        try {
+          localStorage.setItem('fmsort_lib_dock_side', 'left');
+        } catch {}
       } else if (upEv.clientX >= window.innerWidth - 56) {
         setLibDockSide('right');
         setMenuPosition(null);
         setSnapGhostSide(null);
+        try {
+          localStorage.setItem('fmsort_lib_dock_side', 'right');
+        } catch {}
       } else {
         setSnapGhostSide(null);
       }
@@ -1421,9 +2174,20 @@ export const App: React.FC = () => {
         if (upEv.clientX <= 56) {
           setLibDockSide('left');
           setMenuPosition(null);
+          try {
+            localStorage.setItem('fmsort_lib_dock_side', 'left');
+          } catch {}
         } else if (upEv.clientX >= window.innerWidth - 56) {
           setLibDockSide('right');
           setMenuPosition(null);
+          try {
+            localStorage.setItem('fmsort_lib_dock_side', 'right');
+          } catch {}
+        } else {
+          setLibDockSide('floating');
+          try {
+            localStorage.setItem('fmsort_lib_dock_side', 'floating');
+          } catch {}
         }
         setSnapGhostSide(null);
         setTimeout(() => {
@@ -1445,19 +2209,26 @@ export const App: React.FC = () => {
 
     const startX = e.clientX;
     const startW = menuWidth;
+    let latestW = startW;
     isResizingDrawerRef.current = true;
     setIsInteracting(true);
 
     const handleMouseMove = (moveEv: MouseEvent) => {
       moveEv.preventDefault();
       const deltaX = side === 'left' ? (moveEv.clientX - startX) : (startX - moveEv.clientX);
-      const newW = Math.max(240, Math.min(500, startW + deltaX));
-      setMenuWidth(Math.round(newW));
+      const maxSidebarW = Math.max(260, Math.min(500, window.innerWidth - 440));
+      const newW = Math.max(220, Math.min(maxSidebarW, startW + deltaX));
+      latestW = Math.round(newW);
+      setMenuWidth(latestW);
     };
 
     const handleMouseUp = () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      try {
+        localStorage.setItem('fmsort_docked_sidebar_width', String(latestW));
+        localStorage.setItem('fmsort_lib_dock_side', side);
+      } catch {}
       setTimeout(() => {
         isResizingDrawerRef.current = false;
         setIsInteracting(false);
@@ -1585,6 +2356,7 @@ export const App: React.FC = () => {
 
   const loadTree = async (preferredNodeId?: string) => {
     try {
+      await clientEnsureSystemItems().catch(() => {});
       const data = await fetchTree();
       setTree(data);
 
@@ -1592,9 +2364,9 @@ export const App: React.FC = () => {
       const curActiveNodeId = activeNodeIdRef.current || activeNodeId;
 
       let targetId = '';
-      if (preferredNodeId && findNodeById(data, preferredNodeId)) {
+      if (preferredNodeId && (findNodeById(data, preferredNodeId) || preferredNodeId.startsWith('discover:'))) {
         targetId = preferredNodeId;
-      } else if (curActiveNodeId && findNodeById(data, curActiveNodeId)) {
+      } else if (curActiveNodeId && (findNodeById(data, curActiveNodeId) || curActiveNodeId.startsWith('discover:'))) {
         targetId = curActiveNodeId;
       } else {
         const curWs = workspaces.find(w => w.id === curWsId);
@@ -1715,7 +2487,7 @@ export const App: React.FC = () => {
       if (columnMenuRef.current && !columnMenuRef.current.contains(e.target as Node)) {
         setColumnMenuOpen(false);
       }
-      if (!isMenuPinnedRef.current && treeDropdownOpen) {
+      if (!isMenuPinnedRef.current && treeDropdownOpen && libDockSide === 'floating') {
         const isClickInsideLib = dropdownContainerRef.current?.contains(e.target as Node);
         const isClickInsideDock = workspacesDockRef.current?.contains(e.target as Node);
         if (!isClickInsideLib && !isClickInsideDock) {
@@ -1732,7 +2504,7 @@ export const App: React.FC = () => {
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [treeDropdownOpen]);
+  }, [treeDropdownOpen, libDockSide]);
 
   // Keyboard shortcuts for Command Palette, Back navigation, and Workspace Dock
   useEffect(() => {
@@ -1760,7 +2532,7 @@ export const App: React.FC = () => {
           switchWorkspace(workspaces[targetIdx].id);
         }
       } else if (e.key === 'Escape') {
-        if (!isMenuPinnedRef.current) {
+        if (!isMenuPinnedRef.current && libDockSide === 'floating') {
           setTreeDropdownOpen(false);
         }
         setWorkspacePickerOpen(false);
@@ -1769,7 +2541,6 @@ export const App: React.FC = () => {
         setSelectMultipleMode(false);
         setContextMenu(prev => ({ ...prev, isOpen: false }));
         setImportModalOpen(false);
-        setTuneImportOpen(false);
         setCommandPaletteOpen(false);
         setNewContainerOpen(false);
         setNewTrackOpen(false);
@@ -1795,11 +2566,6 @@ export const App: React.FC = () => {
   }, [activeNodeId, activePath, workspaces, activeWorkspaceId]);
 
 
-  const handleOpenTuneImport = (node?: LibraryNode | null) => {
-    setTuneImportTargetNode(node || selectedNode || activeNode || null);
-    setTuneImportOpen(true);
-  };
-
   const handleImportSuggestedProject = async (project: SuggestedProject) => {
     if (!activeNode) return;
     try {
@@ -1819,6 +2585,141 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSelectDiscoverItem = async (item: DiscoverItem) => {
+    setCommandPaletteOpen(false);
+    try {
+      if (item.kind === 'discover-artist') {
+        const details = await fetchDiscoverArtistDetails(item.id);
+        if (!details) {
+          showToast(`Failed to load details for "${item.name}"`);
+          return;
+        }
+        const node = discoverArtistToNode(details);
+        setDiscoverNode(node);
+        selectNode(node);
+      } else if (item.kind === 'discover-album') {
+        const details = await fetchDiscoverAlbumDetails(item.id);
+        if (!details) {
+          showToast(`Failed to load details for "${item.title}"`);
+          return;
+        }
+        const node = discoverAlbumToNode(details);
+        setDiscoverNode(node);
+        selectNode(node);
+      } else if (item.kind === 'discover-track') {
+        if (item.albumId) {
+          const details = await fetchDiscoverAlbumDetails(item.albumId);
+          if (details) {
+            const node = discoverAlbumToNode(details);
+            setDiscoverNode(node);
+            selectNode(node);
+            const foundTrack =
+              node.tracks.find(t => t.mb === `deezer-${item.id}` || t.t.toLowerCase() === item.title.toLowerCase()) ||
+              node.tracks[0];
+            if (foundTrack) {
+              setSelectedTrackIds(new Set([foundTrack.id]));
+              playerService.playTrack(foundTrack, node.tracks, deezerSession?.arl);
+            }
+            return;
+          }
+        }
+        // Fallback: single track node
+        const trackNode: LibraryNode = {
+          id: `discover:track:${item.id}`,
+          parent_id: null,
+          type: 'Album',
+          name: item.album || item.title,
+          sort_order: 0,
+          cover_url: item.cover,
+          children: [],
+          tracks: [
+            {
+              id: -Math.abs(Number(item.id)),
+              node_id: `discover:track:${item.id}`,
+              t: item.title,
+              a: item.artist,
+              al: item.album,
+              y: item.year || 0,
+              f: 'Digital',
+              c: '—',
+              bc: '—',
+              mb: `deezer-${item.id}`,
+              isrc: item.isrc || '',
+              len: item.duration || 0,
+              bpm: 0,
+              key: '',
+              sort_order: 0,
+              cover_url: item.cover,
+            },
+          ],
+        };
+        setDiscoverNode(trackNode);
+        selectNode(trackNode);
+        setSelectedTrackIds(new Set([trackNode.tracks[0].id]));
+        playerService.playTrack(trackNode.tracks[0], trackNode.tracks, deezerSession?.arl);
+      }
+    } catch (err: any) {
+      console.warn('Discover item load error:', err);
+    }
+  };
+
+  const handleSaveDiscoverToLibrary = async (targetNodeArg?: LibraryNode) => {
+    const nodeToSave = targetNodeArg || activeNode;
+    if (!nodeToSave || !nodeToSave.id.startsWith('discover:')) return;
+    setSavingDiscover(true);
+    try {
+      const targetCrateId = selectedNodeId && selectedNodeId !== nodeToSave.id && !selectedNodeId.startsWith('discover:') ? selectedNodeId : 'root';
+      if (nodeToSave.type === 'Album') {
+        const albumIdMatch = nodeToSave.id.match(/^discover:album:(\d+)$/);
+        if (albumIdMatch) {
+          const releaseId = albumIdMatch[1];
+          const res = await importUniversalRelease('deezer', releaseId, targetCrateId, true, nodeToSave.cover_url);
+          await loadTree(res.destNodeId);
+          setActiveNodeId(res.destNodeId);
+          showToast(`Saved "${nodeToSave.name}" to your library!`);
+          return;
+        }
+        // Fallback: create node and insert tracks manually
+        const newAlbum = await createNode({
+          parent_id: targetCrateId !== 'root' ? targetCrateId : null,
+          type: 'Album',
+          name: nodeToSave.name,
+          cover_url: nodeToSave.cover_url || '',
+        });
+        for (let i = 0; i < (nodeToSave.tracks || []).length; i++) {
+          const t = nodeToSave.tracks[i];
+          await createTrack(newAlbum.id, {
+            t: t.t,
+            a: t.a,
+            al: t.al,
+            y: t.y,
+            f: t.f,
+            c: t.c,
+            bc: t.bc,
+            mb: t.mb,
+            isrc: t.isrc,
+            len: t.len,
+            sort_order: i,
+            cover_url: t.cover_url,
+          });
+        }
+        await loadTree(newAlbum.id);
+        setActiveNodeId(newAlbum.id);
+        showToast(`Saved "${nodeToSave.name}" to your library!`);
+      } else if (nodeToSave.type === 'Artist') {
+        const res = await importArtistContainer(nodeToSave.name, targetCrateId, nodeToSave.cover_url);
+        await loadTree(res.destNodeId);
+        setActiveNodeId(res.destNodeId);
+        showToast(`Saved artist "${nodeToSave.name}" to your library!`);
+      }
+    } catch (err: any) {
+      console.warn('Failed to save discover item to library:', err);
+      showToast(err?.message || 'Failed to save to library');
+    } finally {
+      setSavingDiscover(false);
+    }
+  };
+
   const handleEnrichActiveTracksIsrc = async () => {
     if (!activeFlatTracks.length) return;
     setEnrichingIsrc(true);
@@ -1832,6 +2733,64 @@ export const App: React.FC = () => {
       setEnrichingIsrc(false);
     }
   };
+
+  const handleSyncAlbumTracklist = async (targetAlbumId?: string) => {
+    const albumId = targetAlbumId || (activeNode?.type === 'Album' ? activeNode.id : null);
+    if (!albumId || albumId.startsWith('discover:')) return;
+    setSyncingTracklist(true);
+    try {
+      const res = await syncAlbumTracklist(albumId);
+      showToast(`Synced tracklist: ${res.totalTracks} tracks (${res.addedCount} added, ${res.updatedCount} updated)`);
+      await loadTree(albumId);
+    } catch (err: any) {
+      console.warn('Failed to sync tracklist:', err);
+      showToast(err?.message || 'Failed to sync tracklist');
+    } finally {
+      setSyncingTracklist(false);
+    }
+  };
+
+  const handleDeduplicateAlbum = async (targetAlbumId?: string) => {
+    const albumId = targetAlbumId || (activeNode?.type === 'Album' ? activeNode.id : null);
+    if (!albumId || albumId.startsWith('discover:')) return;
+    setDeduplicatingAlbumState(true);
+    try {
+      const res = await deduplicateAlbum(albumId);
+      if (res.removedCount > 0) {
+        showToast(`Deduplicated: removed ${res.removedCount} duplicate track${res.removedCount === 1 ? '' : 's'}`);
+      } else {
+        showToast('No duplicate tracks found. Track sequence verified.');
+      }
+      await loadTree(albumId);
+    } catch (err: any) {
+      console.warn('Failed to deduplicate album:', err);
+      showToast(err?.message || 'Failed to deduplicate album');
+    } finally {
+      setDeduplicatingAlbumState(false);
+    }
+  };
+
+  const activeAlbumHasDuplicates = useMemo(() => {
+    if (!activeNode || activeNode.type !== 'Album' || activeNode.id.startsWith('discover:')) return false;
+    const seenTitles = new Set<string>();
+    const seenSortOrders = new Set<number>();
+    for (const t of activeFlatTracks) {
+      const norm = t.t.toLowerCase()
+        .replace(/\s*[\(\[](?:feat\.?|featuring)[^\)\]]*[\)\]]/gi, '')
+        .replace(/\s*-\s*(?:feat\.?|featuring).*$/gi, '')
+        .replace(/\s*[\(\[](?:(?:\d{4}\s+)?(?:remaster(?:ed)?|digital master|album version|single version|radio edit|edit|mono|stereo|deluxe|bonus|live|expanded)[\s\w\/-]*|(?:\d{4}))[\)\]].*$/i, '')
+        .replace(/\s*-\s*(?:(?:\d{4}\s+)?remaster(?:ed)?|digital master|album version|single version|radio edit|edit|mono|stereo).*$/i, '')
+        .replace(/[^\w\s]/g, '')
+        .trim();
+      if (seenTitles.has(norm)) return true;
+      seenTitles.add(norm);
+      if (t.sort_order !== undefined && t.sort_order > 0) {
+        if (seenSortOrders.has(t.sort_order)) return true;
+        seenSortOrders.add(t.sort_order);
+      }
+    }
+    return false;
+  }, [activeNode, activeFlatTracks]);
 
   // Fetch & manage bigger Discogs art backdrop for active Album / Artist / Folder
   useEffect(() => {
@@ -1847,7 +2806,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (activeNode.type !== 'Album' && activeNode.type !== 'Artist' && activeNode.type !== 'Playlist') {
+    if (activeNode.type !== 'Album' && activeNode.type !== 'Artist') {
       setHeroBackdrop(null);
       return;
     }
@@ -1860,8 +2819,8 @@ export const App: React.FC = () => {
       return;
     }
 
-    // 1. Initial immediate backdrop from node's cover or track's cover
-    const immediateCover = activeNode.cover_url || activeNode.tracks?.[0]?.cover_url || null;
+    // 1. Initial immediate backdrop from node's cover or track's cover (only for single albums)
+    const immediateCover = activeNode.cover_url || (activeNode.type === 'Album' ? activeNode.tracks?.[0]?.cover_url : null) || null;
     setHeroBackdrop(immediateCover);
 
     // 2. Fetch bigger art from Discogs
@@ -1872,8 +2831,8 @@ export const App: React.FC = () => {
         if (!isCurrent) return;
         if (art && art.cover_image) {
           setHeroBackdrop(art.cover_image);
-          // Persist onto node if none was set
-          if (!activeNode.cover_url) {
+          // Persist onto node if none was set (only for saved library nodes)
+          if (!activeNode.id.startsWith('discover:') && !activeNode.cover_url) {
             updateNode(activeNode.id, { cover_url: art.cover_image }).catch(() => {});
           }
         }
@@ -1885,10 +2844,9 @@ export const App: React.FC = () => {
     };
   }, [activeNode?.id, activeNode?.name, activeNode?.type, activeNode?.cover_url, isNodeCompletionEnabled, completedAlbumKeys]);
 
-  // Reset artist profile and suggestions state on container change (auto-collapsed by default)
+  // Reset artist profile state on container change (auto-collapsed by default)
   useEffect(() => {
     setArtistInfoExpanded(false);
-    setShowArtistSuggestions(false);
     setArtistProfile(null);
     setLoadingProfile(false);
   }, [activeNode?.id]);
@@ -1916,7 +2874,7 @@ export const App: React.FC = () => {
 
   // Context Menu Trigger Handlers
   const handleTrackContextMenu = (e: React.MouseEvent, track: Track) => {
-    if (e.shiftKey) return;
+    if (appSettings.disableContextMenu || e.shiftKey) return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -1944,6 +2902,7 @@ export const App: React.FC = () => {
   };
 
   const handleNodeContextMenu = (e: React.MouseEvent, node: LibraryNode) => {
+    if (appSettings.disableContextMenu) return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -1973,7 +2932,7 @@ export const App: React.FC = () => {
   };
 
   const handleTableContextMenu = (e: React.MouseEvent) => {
-    if (e.shiftKey) return;
+    if (appSettings.disableContextMenu || e.shiftKey) return;
     if ((e.target as HTMLElement).closest('.t') || (e.target as HTMLElement).closest('.folder-item-hero-row') || (e.target as HTMLElement).closest('.h')) return;
     e.preventDefault();
 
@@ -1989,7 +2948,7 @@ export const App: React.FC = () => {
   };
 
   const handleSidebarContextMenu = (e: React.MouseEvent) => {
-    if (e.shiftKey) return;
+    if (appSettings.disableContextMenu || e.shiftKey) return;
     if ((e.target as HTMLElement).closest('.n')) return;
     e.preventDefault();
 
@@ -2004,6 +2963,10 @@ export const App: React.FC = () => {
   };
 
   const handleResolveIsrcAction = async (track: Track) => {
+    if (track.node_id === SYSTEM_RECENTLY_PLAYED_ID || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      showToast('Cannot modify metadata in Recently Played (read-only)');
+      return;
+    }
     showToast(`Searching ISRC for "${track.t}"...`);
     try {
       const res = await enrichTrackIsrc(track.id);
@@ -2019,6 +2982,10 @@ export const App: React.FC = () => {
   };
 
   const handleBatchResolveIsrcAction = async () => {
+    if (activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      showToast('Cannot modify metadata in Recently Played (read-only)');
+      return;
+    }
     const ids = Array.from(selectedTrackIds);
     if (ids.length === 0) return;
     showToast(`Resolving ISRCs for ${ids.length} tracks...`);
@@ -2032,6 +2999,10 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteTrackAction = async (track: Track) => {
+    if (track.node_id === SYSTEM_RECENTLY_PLAYED_ID || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      showToast('Cannot delete tracks from Recently Played (read-only)');
+      return;
+    }
     if (!confirm(`Delete track "${track.t}"?`)) return;
     try {
       await deleteTrack(track.id);
@@ -2043,6 +3014,10 @@ export const App: React.FC = () => {
   };
 
   const handleBatchDeleteTracksAction = async () => {
+    if (activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      showToast('Cannot delete tracks from Recently Played (read-only)');
+      return;
+    }
     const ids = Array.from(selectedTrackIds);
     if (ids.length === 0) return;
     if (!confirm(`Delete ${ids.length} selected tracks?`)) return;
@@ -2057,6 +3032,14 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteNodeAction = async (node: LibraryNode) => {
+    if (node.id === SYSTEM_FOLDER_ID) {
+      showToast('The System folder is permanent and cannot be deleted');
+      return;
+    }
+    if (node.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      showToast('Recently Played is a system folder and cannot be deleted');
+      return;
+    }
     if (!confirm(`Delete container "${node.name}" and all its contents?`)) return;
     try {
       await deleteNode(node.id);
@@ -2068,11 +3051,15 @@ export const App: React.FC = () => {
   };
 
   const handleBatchDeleteNodesAction = async (nodesToDelete: LibraryNode[]) => {
-    if (nodesToDelete.length === 0) return;
-    if (!confirm(`Delete ${nodesToDelete.length} selected containers and all their contents?`)) return;
+    const validNodes = nodesToDelete.filter(n => n.id !== SYSTEM_RECENTLY_PLAYED_ID && n.id !== SYSTEM_FOLDER_ID);
+    if (validNodes.length === 0) {
+      showToast('System folders cannot be deleted');
+      return;
+    }
+    if (!confirm(`Delete ${validNodes.length} selected containers and all their contents?`)) return;
     try {
-      await Promise.all(nodesToDelete.map(n => deleteNode(n.id)));
-      showToast(`Deleted ${nodesToDelete.length} containers`);
+      await Promise.all(validNodes.map(n => deleteNode(n.id)));
+      showToast(`Deleted ${validNodes.length} containers`);
       setSelectedNodeIds(new Set());
       await loadTree();
     } catch {
@@ -2284,7 +3271,48 @@ export const App: React.FC = () => {
   };
 
   const toggleSectionCollapse = (id: string, currentlyCollapsed: boolean) => {
-    setCollapsedSections(prev => ({ ...prev, [id]: !currentlyCollapsed }));
+    const nextCollapsed = !currentlyCollapsed;
+    setCollapsedSections(prev => ({ ...prev, [id]: nextCollapsed }));
+
+    // When uncollapsing an unindexed discover album that has no tracks loaded yet, fetch them immediately!
+    if (!nextCollapsed && id.startsWith('discover:album:')) {
+      const existingChild = discoverNode?.children?.find(c => c.id === id);
+      if (!existingChild || !existingChild.tracks || existingChild.tracks.length === 0) {
+        setLoadingAlbumIds(prev => new Set(prev).add(id));
+        const albumId = id.replace('discover:album:', '');
+        fetchDiscoverAlbumDetails(albumId)
+          .then(details => {
+            if (details) {
+              const loadedNode = discoverAlbumToNode(details);
+              setDiscoverNode(prev => {
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  children: (prev.children || []).map(c =>
+                    c.id === id
+                      ? {
+                          ...c,
+                          tracks: loadedNode.tracks,
+                          cover_url: loadedNode.cover_url || c.cover_url,
+                        }
+                      : c
+                  ),
+                };
+              });
+            }
+          })
+          .catch(err => {
+            console.warn('[toggleSectionCollapse discover album error]', err);
+          })
+          .finally(() => {
+            setLoadingAlbumIds(prev => {
+              const next = new Set(prev);
+              next.delete(id);
+              return next;
+            });
+          });
+      }
+    }
   };
 
   const toggleTrackSelect = (id: number) => {
@@ -2331,6 +3359,20 @@ export const App: React.FC = () => {
     specificNode?: LibraryNode,
     specificNodes?: LibraryNode[]
   ) => {
+    // Prevent cutting items from Recently Played system crate
+    if (operation === 'cut') {
+      if (
+        activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID ||
+        specificNode?.id === SYSTEM_RECENTLY_PLAYED_ID ||
+        specificNodes?.some(n => n.id === SYSTEM_RECENTLY_PLAYED_ID) ||
+        specificTracks?.some(t => t.node_id === SYSTEM_RECENTLY_PLAYED_ID) ||
+        selectedNodeIds.has(SYSTEM_RECENTLY_PLAYED_ID)
+      ) {
+        showToast('Recently Played folder is read-only (cannot cut)');
+        return;
+      }
+    }
+
     // 1. Specific nodes provided (e.g. from multi-node context menu)
     if (specificNodes && specificNodes.length > 0) {
       const nodeIds = specificNodes.map(n => n.id);
@@ -2476,6 +3518,11 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (targetNode.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      showToast('Cannot paste into Recently Played folder (read-only)');
+      return;
+    }
+
     // Cyclical prevention for containers
     if (clipboard.type === 'nodes' && clipboard.nodeIds) {
       const isSelfOrDescendant = clipboard.nodeIds.some(
@@ -2609,7 +3656,66 @@ export const App: React.FC = () => {
     clearDragState();
   };
 
+  // Import handler for music search panel drag & drop items
+  const handleSearchItemDrop = async (e: React.DragEvent, targetNode: LibraryNode): Promise<boolean> => {
+    if (!targetNode || targetNode.id.startsWith('discover:') || targetNode.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      if (targetNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+        showToast('Recently Played folder is read-only');
+      }
+      return false;
+    }
+    try {
+      const searchTrackRaw = e.dataTransfer.getData('text/fmsort-search-track');
+      if (searchTrackRaw) {
+        const data = JSON.parse(searchTrackRaw);
+        const res = await importSingleTrack({
+          trackId: data.trackId,
+          title: data.title,
+          artist: data.artist,
+          album: data.album,
+          duration: data.duration,
+          coverUrl: data.coverUrl,
+          isrc: data.isrc,
+          targetNodeId: targetNode.id,
+          createAlbumContainer: false,
+        });
+        showToast(`Imported "${data.title}" into "${targetNode.name}"`);
+        clearDragState();
+        await loadTree(targetNode.id);
+        return true;
+      }
+
+      const searchAlbumRaw = e.dataTransfer.getData('text/fmsort-search-album');
+      if (searchAlbumRaw) {
+        const data = JSON.parse(searchAlbumRaw);
+        const { destNodeId } = await importUniversalRelease(data, targetNode.id);
+        showToast(`Imported album "${data.title}" into "${targetNode.name}"`);
+        clearDragState();
+        await loadTree(destNodeId || targetNode.id);
+        return true;
+      }
+
+      const searchArtistRaw = e.dataTransfer.getData('text/fmsort-search-artist');
+      if (searchArtistRaw) {
+        const data = JSON.parse(searchArtistRaw);
+        const { destNodeId } = await importArtistContainer(data.name, targetNode.id, data.thumb);
+        showToast(`Imported artist "${data.name}" into "${targetNode.name}"`);
+        clearDragState();
+        await loadTree(destNodeId || targetNode.id);
+        return true;
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to import dropped search item');
+      clearDragState();
+      return true;
+    }
+    return false;
+  };
+
   const handleNodeDragOver = (e: React.DragEvent, targetNode: LibraryNode) => {
+    if (targetNode.id.startsWith('discover:')) {
+      return;
+    }
     const isSelfOrDescendant = draggingNodeIds.some(
       id => id === targetNode.id || isDescendant(tree, id, targetNode.id)
     ) || (draggedNodesRef.current.some(
@@ -2618,12 +3724,15 @@ export const App: React.FC = () => {
     if (isSelfOrDescendant) {
       return;
     }
+    const isSearch = e.dataTransfer.types.includes('text/fmsort-search-track') ||
+      e.dataTransfer.types.includes('text/fmsort-search-album') ||
+      e.dataTransfer.types.includes('text/fmsort-search-artist');
     const hasTracks = draggingTrackIds.length > 0 || draggedTracksRef.current.length > 0 || e.dataTransfer.types.includes('text/fmsort-tracks');
     const hasNodes = draggingNodeIds.length > 0 || draggingNodeId || draggedNodesRef.current.length > 0 || e.dataTransfer.types.includes('text/fmsort-nodes');
-    if (hasTracks || hasNodes) {
+    if (hasTracks || hasNodes || isSearch) {
       e.preventDefault();
       e.stopPropagation();
-      e.dataTransfer.dropEffect = 'move';
+      e.dataTransfer.dropEffect = 'copy';
       setDropTargetNodeId(targetNode.id);
     }
   };
@@ -2646,11 +3755,29 @@ export const App: React.FC = () => {
     e.stopPropagation();
     setDropTargetNodeId(null);
 
+    if (targetNode.id.startsWith('discover:') || isSystemNode(targetNode.id)) {
+      if (targetNode.id === SYSTEM_RECENTLY_PLAYED_ID) {
+        showToast('Recently Played folder is read-only');
+      }
+      clearDragState();
+      return;
+    }
+
+    // 0. Dropped item from music search panel
+    if (await handleSearchItemDrop(e, targetNode)) {
+      return;
+    }
+
     const trackIds = getDraggedTrackIds(e);
     const nodeIds = getDraggedNodeIds(e);
 
     // 1. Moving tracks into this container
     if (trackIds.length > 0) {
+      if (activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+        showToast('Cannot move tracks out of Recently Played folder (read-only)');
+        clearDragState();
+        return;
+      }
       try {
         await moveTracksBatch(trackIds, targetNode.id);
         showToast(`Moved ${trackIds.length} track${trackIds.length > 1 ? 's' : ''} into "${targetNode.name}"`);
@@ -2666,6 +3793,11 @@ export const App: React.FC = () => {
 
     // 2. Moving / Sorting containers (Folder, Album, Artist, etc.)
     if (nodeIds.length > 0) {
+      if (nodeIds.some(id => isSystemNode(id))) {
+        showToast('System items cannot be moved');
+        clearDragState();
+        return;
+      }
       const validIds = nodeIds.filter(
         id => id !== targetNode.id && !isDescendant(tree, id, targetNode.id)
       );
@@ -2748,11 +3880,17 @@ export const App: React.FC = () => {
   };
 
   const handleEmptySpaceDragOver = (e: React.DragEvent) => {
+    if (activeNode?.id.startsWith('discover:')) {
+      return;
+    }
+    const isSearch = e.dataTransfer.types.includes('text/fmsort-search-track') ||
+      e.dataTransfer.types.includes('text/fmsort-search-album') ||
+      e.dataTransfer.types.includes('text/fmsort-search-artist');
     const hasTracks = draggingTrackIds.length > 0 || draggedTracksRef.current.length > 0 || e.dataTransfer.types.includes('text/fmsort-tracks');
     const hasNodes = draggingNodeIds.length > 0 || draggingNodeId || draggedNodesRef.current.length > 0 || e.dataTransfer.types.includes('text/fmsort-nodes');
-    if (hasTracks || hasNodes) {
+    if (hasTracks || hasNodes || isSearch) {
       e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
+      e.dataTransfer.dropEffect = 'copy';
       if (dropTargetNodeId !== 'empty-space') {
         setDropTargetNodeId('empty-space');
       }
@@ -2775,9 +3913,18 @@ export const App: React.FC = () => {
     setDropTargetNodeId(null);
 
     const targetNode = activeNode || (tree.length > 0 ? tree[0] : null);
-    if (!targetNode) {
-      showToast('No active folder open to drop into');
+    if (!targetNode || targetNode.id.startsWith('discover:') || targetNode.id === SYSTEM_RECENTLY_PLAYED_ID) {
+      if (targetNode?.id === SYSTEM_RECENTLY_PLAYED_ID) {
+        showToast('Recently Played folder is read-only');
+      } else if (!targetNode) {
+        showToast('No active folder open to drop into');
+      }
       clearDragState();
+      return;
+    }
+
+    // 0. Dropped item from music search panel
+    if (await handleSearchItemDrop(e, targetNode)) {
       return;
     }
 
@@ -2884,7 +4031,24 @@ export const App: React.FC = () => {
 
     lastSelectedTrackIdRef.current = track.id;
 
-    if (selectMultipleMode || e.shiftKey || e.metaKey || e.ctrlKey) {
+    if (e.metaKey || e.ctrlKey) {
+      setSelectedTrackIds(prev => {
+        const next = new Set(prev);
+        if (next.has(track.id)) next.delete(track.id);
+        else next.add(track.id);
+        return next;
+      });
+    } else if (e.shiftKey) {
+      setSelectedTrackIds(new Set([track.id]));
+    }
+  };
+
+  const handleTrackDoubleClick = (track: Track, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSelectedNodeIds(new Set());
+    lastSelectedTrackIdRef.current = track.id;
+
+    if (e.metaKey || e.ctrlKey) {
       setSelectedTrackIds(prev => {
         const next = new Set(prev);
         if (next.has(track.id)) next.delete(track.id);
@@ -2966,7 +4130,6 @@ export const App: React.FC = () => {
 
       if (
         importModalOpen ||
-        tuneImportOpen ||
         commandPaletteOpen ||
         newContainerOpen ||
         newTrackOpen ||
@@ -3175,6 +4338,7 @@ export const App: React.FC = () => {
 
       // Create New Container on 'n' / 'N'
       if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
+        if (activeNode?.id.startsWith('discover:') || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) return;
         e.preventDefault();
         setNewContainerOpen(true);
         return;
@@ -3182,15 +4346,9 @@ export const App: React.FC = () => {
 
       // Add Track Manually on 't' / 'T'
       if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 't' || e.key === 'T')) {
+        if (activeNode?.id.startsWith('discover:') || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) return;
         e.preventDefault();
         setNewTrackOpen(true);
-        return;
-      }
-
-      // Spacebar to inspect selected track
-      if (e.key === ' ' && firstSelectedTrack) {
-        e.preventDefault();
-        setActiveTrack(firstSelectedTrack);
         return;
       }
 
@@ -3206,6 +4364,7 @@ export const App: React.FC = () => {
 
       // Cut (⌘X / Ctrl+X)
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'x' || e.key === 'X')) {
+        if (activeNode?.id.startsWith('discover:')) return;
         const hasSelection = (window.getSelection()?.toString() || '').trim().length > 0;
         if (!hasSelection && (selectedTrackIds.size > 0 || selectedNodeIds.size > 0 || activeTrack || activeNode)) {
           e.preventDefault();
@@ -3216,6 +4375,7 @@ export const App: React.FC = () => {
 
       // Paste (⌘V / Ctrl+V)
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'v' || e.key === 'V')) {
+        if (activeNode?.id.startsWith('discover:')) return;
         if (clipboard) {
           e.preventDefault();
           pasteClipboard();
@@ -3269,12 +4429,13 @@ export const App: React.FC = () => {
         ((e.metaKey || e.ctrlKey) && (e.key === 'i' || e.key === 'I'));
 
       if (isSearchShortcut) {
+        if (activeNode?.id.startsWith('discover:') || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) return;
         e.preventDefault();
-        const targetId = selectedNode
+        const targetId = selectedNode && selectedNode.id !== SYSTEM_RECENTLY_PLAYED_ID
           ? selectedNode.id
-          : firstSelectedTrack
+          : firstSelectedTrack && firstSelectedTrack.node_id !== SYSTEM_RECENTLY_PLAYED_ID
             ? (firstSelectedTrack.parent_id || 'uncategorized')
-            : (activeNode?.id || 'uncategorized');
+            : (activeNode?.id !== SYSTEM_RECENTLY_PLAYED_ID ? (activeNode?.id || 'uncategorized') : 'uncategorized');
         setSearchInitialQuery('');
         setSearchInitialTargetNodeId(targetId);
         setImportModalOpen(true);
@@ -3290,23 +4451,27 @@ export const App: React.FC = () => {
             return;
           }
           if (e.key === 'e' || e.key === 'E') {
+            if (selectedNode.id.startsWith('discover:') || selectedNode.id === SYSTEM_RECENTLY_PLAYED_ID) return;
             e.preventDefault();
             setNodeToEdit(selectedNode);
             setNodeEditOpen(true);
             return;
           }
           if (e.key === 'r' || e.key === 'R') {
+            if (selectedNode.id.startsWith('discover:') || selectedNode.id === SYSTEM_RECENTLY_PLAYED_ID) return;
             e.preventDefault();
             handleResolveNodeIsrcsAction(selectedNode);
             return;
           }
           if (e.key === 'a' || e.key === 'A') {
+            if (selectedNode.id.startsWith('discover:') || selectedNode.id === SYSTEM_RECENTLY_PLAYED_ID) return;
             e.preventDefault();
             setNewTrackOpen(true);
             return;
           }
         }
         if (e.key === 'Backspace' || e.key === 'Delete') {
+          if (Array.from(selectedNodeIds).some(id => id.startsWith('discover:') || id === SYSTEM_RECENTLY_PLAYED_ID)) return;
           e.preventDefault();
           if (selectedNodeIds.size === 1 && selectedNode) {
             handleDeleteNodeAction(selectedNode);
@@ -3322,14 +4487,8 @@ export const App: React.FC = () => {
 
       // Track Shortcuts
       if (selectedTrackIds.size > 0) {
-        if (e.key === 'Enter' || e.key === 'e' || e.key === 'E') {
-          if (firstSelectedTrack) {
-            e.preventDefault();
-            setActiveTrack(firstSelectedTrack);
-          }
-          return;
-        }
         if (e.key === 'r' || e.key === 'R') {
+          if (activeNode?.id.startsWith('discover:') || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) return;
           e.preventDefault();
           if (selectedTrackIds.size === 1 && firstSelectedTrack) {
             handleResolveIsrcAction(firstSelectedTrack);
@@ -3339,11 +4498,13 @@ export const App: React.FC = () => {
           return;
         }
         if (e.key === 'm' || e.key === 'M') {
+          if (activeNode?.id.startsWith('discover:') || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) return;
           e.preventDefault();
           setMoveTracksOpen(true);
           return;
         }
         if (e.key === 'Backspace' || e.key === 'Delete') {
+          if (activeNode?.id.startsWith('discover:') || activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID) return;
           e.preventDefault();
           if (selectedTrackIds.size === 1 && firstSelectedTrack) {
             handleDeleteTrackAction(firstSelectedTrack);
@@ -3369,7 +4530,6 @@ export const App: React.FC = () => {
     selectedTrackIds,
     firstSelectedTrack,
     importModalOpen,
-    tuneImportOpen,
     commandPaletteOpen,
     newContainerOpen,
     newTrackOpen,
@@ -3392,7 +4552,9 @@ export const App: React.FC = () => {
 
   // Helper to sort tracks
   const sortTracks = (tracks: Track[]): Track[] => {
-    if (!sortConfig) return tracks;
+    if (!sortConfig) {
+      return [...tracks].sort((a, b) => ((a.sort_order ?? 0) - (b.sort_order ?? 0)) || (a.id - b.id));
+    }
     const { key, direction } = sortConfig;
     const mult = direction === 'asc' ? 1 : -1;
 
@@ -3401,6 +4563,10 @@ export const App: React.FC = () => {
       let vb: any = '';
 
       switch (key) {
+        case 'track_no':
+          va = a.sort_order ?? 0;
+          vb = b.sort_order ?? 0;
+          break;
         case 'title':
           va = a.t.toLowerCase();
           vb = b.t.toLowerCase();
@@ -3453,7 +4619,7 @@ export const App: React.FC = () => {
 
       if (va > vb) return 1 * mult;
       if (va < vb) return -1 * mult;
-      return 0;
+      return ((a.sort_order ?? 0) - (b.sort_order ?? 0)) || (a.id - b.id);
     });
   };
 
@@ -3468,6 +4634,10 @@ export const App: React.FC = () => {
       let vb: any = '';
 
       switch (key) {
+        case 'track_no':
+          va = a.sort_order ?? 0;
+          vb = b.sort_order ?? 0;
+          break;
         case 'title':
         case 'album':
           va = a.name.toLowerCase();
@@ -3481,13 +4651,13 @@ export const App: React.FC = () => {
           break;
         }
         case 'year': {
-          const ya = a.tracks?.[0]?.y || 0;
-          const yb = b.tracks?.[0]?.y || 0;
+          const ya = a.tracks?.[0]?.y || (a as any).year || 0;
+          const yb = b.tracks?.[0]?.y || (b as any).year || 0;
           return (ya - yb) * mult;
         }
         case 'format':
-          va = a.type.toLowerCase();
-          vb = b.type.toLowerCase();
+          va = ((a as any).format || (a.tracks?.[0]?.f) || a.type).toLowerCase();
+          vb = ((b as any).format || (b.tracks?.[0]?.f) || b.type).toLowerCase();
           break;
         case 'cat':
           va = (a.tracks?.[0]?.c || '').toLowerCase();
@@ -3548,13 +4718,14 @@ export const App: React.FC = () => {
     const isSelected = selectedNodeIds.has(n.id);
     const isTarget = dropTargetNodeId === n.id;
     const isDragging = draggingNodeIds.includes(n.id) || draggingNodeId === n.id;
-    const isPinned = pinnedCrateIds.includes(n.id);
+    const isSystem = isSystemNode(n.id);
+    const isPinned = !isSystem && pinnedCrateIds.includes(n.id);
 
     return (
       <React.Fragment key={n.id}>
         <div
           id={`lib-tree-node-${n.id}`}
-          className={`n ${isActive ? 'on' : ''} ${isSelected ? 'is-selected' : ''} ${isTarget ? 'is-drop-target' : ''} ${isDragging ? 'is-dragging' : ''} ${focusedLibNodeId === n.id ? 'is-keyboard-focused' : ''}`}
+          className={`n ${isActive ? 'on' : ''} ${isSelected ? 'is-selected' : ''} ${isTarget ? 'is-drop-target' : ''} ${isDragging ? 'is-dragging' : ''} ${focusedLibNodeId === n.id ? 'is-keyboard-focused' : ''} ${isSystem ? 'is-system-folder' : ''}`}
           style={{ paddingLeft: `${6 + depth * 14}px` }}
           tabIndex={0}
           role="treeitem"
@@ -3603,8 +4774,8 @@ export const App: React.FC = () => {
               openInNewWorkspace(n);
             }
           }}
-          draggable={true}
-          onDragStart={e => handleNodeDragStart(e, n)}
+          draggable={!isSystem}
+          onDragStart={e => !isSystem && handleNodeDragStart(e, n)}
           onDragEnd={handleDragEnd}
           onDragOver={e => handleNodeDragOver(e, n)}
           onDragLeave={e => handleNodeDragLeave(e, n)}
@@ -3625,29 +4796,33 @@ export const App: React.FC = () => {
             seed={n.name}
             rounded={3}
           />
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>{n.name}</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span>{n.name}</span>
+          </span>
 
           {/* Quick pin & manage buttons on hover / focus */}
           <div className="tree-node-actions" onClick={e => e.stopPropagation()}>
-            <button
-              type="button"
-              className={`tree-pin-btn ${isPinned ? 'pinned' : ''}`}
-              title={isPinned ? 'Unpin folder' : 'Pin folder to top'}
-              tabIndex={0}
-              onClick={e => togglePinCrate(n.id, e)}
-              onKeyDown={e => {
-                if (e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  document.getElementById(`lib-tree-node-${n.id}`)?.focus();
-                } else if (e.key === 'ArrowRight') {
-                  e.preventDefault();
-                  const moreBtn = document.getElementById(`lib-tree-node-${n.id}`)?.querySelector<HTMLElement>('.node-more-btn');
-                  moreBtn?.focus();
-                }
-              }}
-            >
-              <Pin size={11} style={isPinned ? { color: '#f59e0b', fill: '#f59e0b' } : undefined} />
-            </button>
+            {!isSystem && (
+              <button
+                type="button"
+                className={`tree-pin-btn ${isPinned ? 'pinned' : ''}`}
+                title={isPinned ? 'Unpin folder' : 'Pin folder to top'}
+                tabIndex={0}
+                onClick={e => togglePinCrate(n.id, e)}
+                onKeyDown={e => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    document.getElementById(`lib-tree-node-${n.id}`)?.focus();
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    const moreBtn = document.getElementById(`lib-tree-node-${n.id}`)?.querySelector<HTMLElement>('.node-more-btn');
+                    moreBtn?.focus();
+                  }
+                }}
+              >
+                <Pin size={11} style={isPinned ? { color: '#f59e0b', fill: '#f59e0b' } : undefined} />
+              </button>
+            )}
             <button
               type="button"
               className="node-more-btn"
@@ -3745,6 +4920,9 @@ export const App: React.FC = () => {
           />
           <span className="workspace-picker-item-name">{n.name}</span>
           <div className="workspace-picker-item-meta">
+            {n.category && !isSystemNode(n.id) ? (
+              <span className="workspace-picker-cat-badge">{n.category}</span>
+            ) : null}
             <span className="workspace-picker-type-badge">{n.type}</span>
             {n.tracks && n.tracks.length > 0 && (
               <span className="workspace-picker-count-badge">{n.tracks.length}</span>
@@ -3773,10 +4951,28 @@ export const App: React.FC = () => {
       }
     }
 
+    // Map each track in this container to its unique 1-based sequence
+    const trackOrderMap = new Map<number, number>();
+    const seenOrders = new Set<number>();
+    let hasConflictingOrders = false;
+    for (const t of (n.tracks || [])) {
+      if (t.sort_order === undefined || t.sort_order <= 0 || seenOrders.has(t.sort_order)) {
+        hasConflictingOrders = true;
+        break;
+      }
+      seenOrders.add(t.sort_order);
+    }
+
+    (n.tracks || []).forEach((t, i) => {
+      // If authentic unique positive sort_orders already exist, keep them; otherwise use clean sequential 1..N
+      const num = hasConflictingOrders ? (i + 1) : (t.sort_order ?? (i + 1));
+      trackOrderMap.set(t.id, num);
+    });
+
     const sorted = sortTracks(nodeTracks);
 
     // Track rows
-    sorted.forEach(t => {
+    sorted.forEach((t, idx) => {
       const isSelected = selectedTrackIds.has(t.id);
       const completionActiveForTrack = isNodeCompletionEnabled(n.id);
       const isTrackAlbumIncomplete = completionActiveForTrack && Boolean(t.al) && !isAlbumCompleted(t.a, t.al, completedAlbumKeys);
@@ -3790,7 +4986,7 @@ export const App: React.FC = () => {
           onDragStart={e => handleTrackDragStart(e, t)}
           onDragEnd={handleDragEnd}
           onClick={e => handleTrackClick(t, e)}
-          onDoubleClick={() => setActiveTrack(t)}
+          onDoubleClick={e => handleTrackDoubleClick(t, e)}
           onContextMenu={e => handleTrackContextMenu(e, t)}
           onKeyDown={e => {
             if (e.key === 'ArrowDown') {
@@ -3807,20 +5003,48 @@ export const App: React.FC = () => {
               if (moreBtn) moreBtn.focus();
             } else if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              setActiveTrack(t);
+              setSelectedTrackIds(prev => {
+                const next = new Set(prev);
+                if (next.has(t.id)) next.delete(t.id);
+                else next.add(t.id);
+                return next;
+              });
+              lastSelectedTrackIdRef.current = t.id;
             }
           }}
         >
           {activeCols.map((col, colIdx) => {
             const cellStyle = colIdx === 0 ? { paddingLeft: `${14 + depth * 18}px` } : undefined;
+            const titleCellStyle = { paddingLeft: `${(colIdx === 0 ? 14 : 6) + depth * 18}px` };
+
+            if (col.key === 'track_no') {
+              const trackNum = trackOrderMap.get(t.id) ?? (idx + 1);
+              return (
+                <td
+                  key={col.key}
+                  className="mono"
+                  style={{
+                    textAlign: 'right',
+                    paddingRight: 10,
+                    color: 'var(--mu)',
+                    fontSize: '11px',
+                    userSelect: 'none',
+                    width: 38,
+                  }}
+                >
+                  {trackNum}
+                </td>
+              );
+            }
             if (col.key === 'title') {
               return (
-                <td key={col.key} style={cellStyle}>
+                <td key={col.key} style={titleCellStyle}>
                   <div className="tree-node-cell" style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
-                    {isDlinked ? (
+                    {!appSettings.disableMusicPreviews && (
                       <button
                         type="button"
                         className="track-play-btn"
+                        onMouseEnter={() => playerService.prewarmTrack(t)}
                         onClick={(e) => {
                           e.stopPropagation();
                           const isCurrent = playerState.currentTrack?.id === t.id;
@@ -3833,9 +5057,13 @@ export const App: React.FC = () => {
                           }
                         }}
                         style={{
-                          background: playerState.currentTrack?.id === t.id && playerState.isPlaying ? 'rgba(16, 185, 129, 0.25)' : 'rgba(255, 255, 255, 0.08)',
-                          border: '1px solid ' + (playerState.currentTrack?.id === t.id ? '#10b981' : 'rgba(255, 255, 255, 0.15)'),
-                          color: playerState.currentTrack?.id === t.id ? '#10b981' : '#e4e4e7',
+                          background: playerState.currentTrack?.id === t.id && playerState.isPlaying
+                            ? 'rgba(255, 255, 255, 0.22)'
+                            : 'rgba(255, 255, 255, 0.08)',
+                          border: '1px solid ' + (playerState.currentTrack?.id === t.id && playerState.isPlaying
+                            ? 'rgba(255, 255, 255, 0.45)'
+                            : 'rgba(255, 255, 255, 0.15)'),
+                          color: playerState.currentTrack?.id === t.id ? '#ffffff' : '#d4d4d8',
                           cursor: 'pointer',
                           padding: 0,
                           borderRadius: '50%',
@@ -3847,7 +5075,7 @@ export const App: React.FC = () => {
                           flexShrink: 0,
                           transition: 'all 0.15s ease',
                         }}
-                        title={playerState.currentTrack?.id === t.id && playerState.isPlaying ? 'Pause' : 'Play on Deezer'}
+                        title={playerState.currentTrack?.id === t.id && playerState.isPlaying ? 'Pause' : isDlinked ? 'Play full track on Deezer' : 'Play 30s preview'}
                       >
                         {playerState.currentTrack?.id === t.id && playerState.isLoading ? (
                           <Loader2 size={11} className="animate-spin" />
@@ -3857,12 +5085,10 @@ export const App: React.FC = () => {
                           <Play size={10} fill="currentColor" style={{ marginLeft: 1 }} />
                         )}
                       </button>
-                    ) : (
-                      <span className="ar empty" style={{ width: 14 }} />
                     )}
                     <CoverArt
                       id={t.id}
-                      src={t.cover_url || n.cover_url}
+                      src={t.cover_url || (n.type === 'Album' ? n.cover_url : null)}
                       alt={t.t}
                       size={24}
                       type="track"
@@ -3870,8 +5096,9 @@ export const App: React.FC = () => {
                       rounded={4}
                     />
                     <span
-                      className="ttl"
+                      className={`ttl ${playerState.currentTrack?.id === t.id ? 'is-playing' : ''}`}
                       tabIndex={0}
+                      style={playerState.currentTrack?.id === t.id ? { color: '#ffffff', fontWeight: 600 } : undefined}
                     >
                       {t.t}
                     </span>
@@ -3879,8 +5106,46 @@ export const App: React.FC = () => {
                 </td>
               );
             }
-            if (col.key === 'artist') return <td key={col.key} style={cellStyle}>{t.a}</td>;
-            if (col.key === 'album') return <td key={col.key} style={cellStyle}>{t.al}</td>;
+            if (col.key === 'artist') {
+              return (
+                <td key={col.key} style={cellStyle}>
+                  {t.a ? (
+                    <span
+                      className="table-nav-link"
+                      title={`Go to ${t.a}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleNavigateToArtist(t.a);
+                      }}
+                    >
+                      {t.a}
+                    </span>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+              );
+            }
+            if (col.key === 'album') {
+              return (
+                <td key={col.key} style={cellStyle}>
+                  {t.al ? (
+                    <span
+                      className="table-nav-link"
+                      title={`Go to ${t.al}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleNavigateToAlbum(t.al, t.a);
+                      }}
+                    >
+                      {t.al}
+                    </span>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+              );
+            }
             if (col.key === 'year') return <td key={col.key} style={cellStyle}>{t.y || '—'}</td>;
             if (col.key === 'format') return <td key={col.key} style={cellStyle}>{t.f || '—'}</td>;
             if (col.key === 'cat') return <td key={col.key} style={cellStyle} className="mono">{t.c || '—'}</td>;
@@ -3903,11 +5168,11 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="node-more-btn track-more-btn"
-              title={`Inspect ${t.t}`}
+              title="More options"
               tabIndex={0}
               onClick={(e) => {
                 e.stopPropagation();
-                setActiveTrack(t);
+                handleTrackContextMenu(e, t);
               }}
               onKeyDown={e => {
                 if (e.key === 'ArrowLeft') {
@@ -3933,8 +5198,9 @@ export const App: React.FC = () => {
       nodeChildren = sortNodes(nodeChildren);
 
       nodeChildren.forEach(child => {
+        const isDiscoverAlbum = child.id.startsWith('discover:album:');
         const childTracks = flattenTracks(child);
-        const hasSubItems = (child.children && child.children.length > 0) || childTracks.length > 0;
+        const hasSubItems = (child.children && child.children.length > 0) || childTracks.length > 0 || isDiscoverAlbum;
         const isCollapsed = q ? false : (hasSubItems ? isSectionCollapsed(child, depth) : true);
         const isNodeSelected = selectedNodeIds.has(child.id);
         const isDropTarget = dropTargetNodeId === child.id;
@@ -3955,7 +5221,7 @@ export const App: React.FC = () => {
             role="row"
             data-context-type="node"
             data-node-id={child.id}
-            draggable={true}
+            draggable={!child.id.startsWith('discover:')}
             onDragStart={e => handleNodeDragStart(e, child)}
             onDragEnd={handleDragEnd}
             onDragOver={e => handleNodeDragOver(e, child)}
@@ -4000,13 +5266,30 @@ export const App: React.FC = () => {
           >
             {activeCols.map((col, colIdx) => {
               const cellStyle = colIdx === 0 ? { paddingLeft: `${14 + depth * 18}px` } : undefined;
+              const titleCellStyle = { paddingLeft: `${(colIdx === 0 ? 14 : 6) + depth * 18}px` };
+
+              if (col.key === 'track_no') {
+                return (
+                  <td
+                    key={col.key}
+                    style={{ textAlign: 'right', paddingRight: 10, color: 'transparent', fontSize: '11px', userSelect: 'none', width: 38 }}
+                    className="mono"
+                  >
+                    —
+                  </td>
+                );
+              }
 
               if (col.key === 'title') {
                 return (
-                  <td key={col.key} style={cellStyle}>
+                  <td key={col.key} style={titleCellStyle}>
                     <div className="tree-node-cell" style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
                       {/* Expand / Collapse Chevron */}
-                      {hasSubItems ? (
+                      {loadingAlbumIds.has(child.id) ? (
+                        <span style={{ width: 14, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <Loader2 size={12} className="animate-spin" style={{ color: '#818cf8' }} />
+                        </span>
+                      ) : hasSubItems ? (
                         <span
                           className={`ar ${isCollapsed ? '' : 'o'}`}
                           title={isCollapsed ? 'Expand' : 'Collapse'}
@@ -4021,10 +5304,10 @@ export const App: React.FC = () => {
                         <span className="ar empty" style={{ width: 14 }} />
                       )}
 
-                      {/* CoverArt (Folders always use text-generated thumbnails; albums and other items always keep small thumbnails in table even in completion mode) */}
+                      {/* CoverArt (Folders and Playlists keep their own container cover or procedural avatar, never borrowing track 1's cover) */}
                       <CoverArt
                         id={child.id}
-                        src={child.type === 'Folder' ? null : (child.cover_url || child.tracks?.[0]?.cover_url || null)}
+                        src={child.type === 'Folder' || child.type === 'Playlist' ? (child.cover_url || null) : (child.cover_url || child.tracks?.[0]?.cover_url || null)}
                         alt={child.name}
                         size={24}
                         type={child.type === 'Artist' ? 'artist' : child.type === 'Playlist' ? 'playlist' : child.type === 'Folder' ? 'folder' : 'album'}
@@ -4047,7 +5330,24 @@ export const App: React.FC = () => {
                   : child.type === 'Artist'
                     ? child.name
                     : '—';
-                return <td key={col.key} style={cellStyle}>{artistDisplay}</td>;
+                return (
+                  <td key={col.key} style={cellStyle}>
+                    {artistDisplay && artistDisplay !== '—' ? (
+                      <span
+                        className="table-nav-link"
+                        title={`Go to ${artistDisplay}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleNavigateToArtist(artistDisplay);
+                        }}
+                      >
+                        {artistDisplay}
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                );
               }
 
               if (col.key === 'album') {
@@ -4056,19 +5356,37 @@ export const App: React.FC = () => {
                   : child.type === 'Artist'
                     ? (child.children?.length ? `${child.children.length} releases` : '—')
                     : '—';
-                return <td key={col.key} style={cellStyle}>{albumDisplay}</td>;
+                const isClickableAlbum = child.type === 'Album';
+                return (
+                  <td key={col.key} style={cellStyle}>
+                    {isClickableAlbum && albumDisplay && albumDisplay !== '—' ? (
+                      <span
+                        className="table-nav-link"
+                        title={`Go to ${albumDisplay}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleNavigateToAlbum(child.name, child.tracks?.[0]?.a);
+                        }}
+                      >
+                        {albumDisplay}
+                      </span>
+                    ) : (
+                      albumDisplay
+                    )}
+                  </td>
+                );
               }
 
               if (col.key === 'year') {
                 const yearDisplay = child.type === 'Album'
-                  ? (child.tracks?.[0]?.y || '—')
+                  ? (child.tracks?.[0]?.y || (child as any).year || '—')
                   : '—';
                 return <td key={col.key} style={cellStyle}>{yearDisplay}</td>;
               }
 
               if (col.key === 'format') {
                 const formatDisplay = child.type === 'Album'
-                  ? (child.tracks?.[0]?.f || 'Album')
+                  ? (child.tracks?.[0]?.f || (child as any).format || 'Album')
                   : child.type;
                 return <td key={col.key} style={cellStyle}>{formatDisplay}</td>;
               }
@@ -4109,7 +5427,7 @@ export const App: React.FC = () => {
                 const totalSeconds = childTracks.reduce((p, x) => p + (x.len || 0), 0);
                 const lenDisplay = totalSeconds > 0
                   ? fmtDuration(totalSeconds)
-                  : (child.children?.length ? `${child.children.length} items` : '—');
+                  : (child as any).trackCount ? `${(child as any).trackCount} tracks` : (child.children?.length ? `${child.children.length} items` : '—');
                 return <td key={col.key} style={cellStyle} className="mono">{lenDisplay}</td>;
               }
 
@@ -4120,26 +5438,28 @@ export const App: React.FC = () => {
             })}
 
             <td style={{ width: 36, textAlign: 'right', paddingRight: 8 }}>
-              <button
-                type="button"
-                className="node-more-btn"
-                title={`Manage ${child.name}`}
-                tabIndex={0}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setNodeToEdit(child);
-                  setNodeEditOpen(true);
-                }}
-                onKeyDown={e => {
-                  if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    const row = e.currentTarget.closest('tr');
-                    row?.focus();
-                  }
-                }}
-              >
-                <MoreHorizontal size={13} />
-              </button>
+              {!child.id.startsWith('discover:') && (
+                <button
+                  type="button"
+                  className="node-more-btn"
+                  title={`Manage ${child.name}`}
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setNodeToEdit(child);
+                    setNodeEditOpen(true);
+                  }}
+                  onKeyDown={e => {
+                    if (e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      const row = e.currentTarget.closest('tr');
+                      row?.focus();
+                    }
+                  }}
+                >
+                  <MoreHorizontal size={13} />
+                </button>
+              )}
             </td>
           </tr>
         );
@@ -4219,6 +5539,38 @@ export const App: React.FC = () => {
         >
           <Pin size={12} style={isMenuPinned ? { color: '#f59e0b', fill: '#f59e0b' } : undefined} />
         </button>
+
+        {/* Category Grouping Toggle Button */}
+        <button
+          type="button"
+          className={`drawer-category-toggle-btn ${isSectionByCategory ? 'active' : ''}`}
+          tabIndex={0}
+          onClick={() => {
+            setIsSectionByCategory(prev => {
+              const next = !prev;
+              try { localStorage.setItem('fmsort_section_by_category', JSON.stringify(next)); } catch {}
+              return next;
+            });
+          }}
+          onMouseDown={e => e.stopPropagation()}
+          title={isSectionByCategory ? 'Sectioning by Category (Active) · Click for flat tree' : 'Enable Category sectioning'}
+          aria-label="Toggle Category sectioning"
+        >
+          <FolderTree size={12} />
+        </button>
+
+        {/* Add New Category Button */}
+        <button
+          type="button"
+          className="drawer-category-toggle-btn"
+          tabIndex={0}
+          onClick={handleAddCategoryPrompt}
+          onMouseDown={e => e.stopPropagation()}
+          title="Create new Category section"
+          aria-label="New Category"
+        >
+          <Plus size={12} />
+        </button>
       </div>
 
       {/* Directory Tree List with Custom Scrollbar */}
@@ -4234,7 +5586,174 @@ export const App: React.FC = () => {
             </p>
           </div>
         ) : (
-          displayedNavNodes.map(n => renderTreeNode(n, 0))
+          <>
+            {/* 1. System items strip (Recently Played, …) — always on top, Discord-style */}
+            {systemNavNodes.length > 0 && (
+              <div className="drawer-system-section" role="group" aria-label="System">
+                {systemNavNodes.map(n => renderTreeNode(n, 0))}
+              </div>
+            )}
+
+            {systemNavNodes.length > 0 && (displayedNavNodes.length > systemNavNodes.length || categorySections.length > 0) && (
+              <div className="drawer-section-divider" />
+            )}
+
+            {!isSectionByCategory ? (
+              displayedNavNodes.filter(n => !isSystemNode(n.id)).map(n => renderTreeNode(n, 0))
+            ) : (
+              <>
+                {/* 2. User-pinned folders */}
+                {pinnedNavNodes.length > 0 && (
+                  <div className="drawer-pinned-section">
+                    {pinnedNavNodes.map(n => renderTreeNode(n, 0))}
+                  </div>
+                )}
+
+                {pinnedNavNodes.length > 0 && (uncategorizedNavNodes.length > 0 || categorySections.length > 0) && (
+                  <div className="drawer-section-divider" />
+                )}
+
+                {/* 3. Uncategorized folders (no header). Dropping a folder here clears its category. */}
+                <div
+                  className={`drawer-uncategorized-section ${isDragOverUncategorized ? 'is-drag-over' : ''} ${categorySections.length > 0 && uncategorizedNavNodes.length === 0 ? 'is-empty' : ''}`}
+                  onDragOver={e => {
+                    if (!e.dataTransfer.types.includes('text/fmsort-nodes') || categorySections.length === 0) return;
+                    e.preventDefault();
+                    setIsDragOverUncategorized(true);
+                  }}
+                  onDragLeave={e => {
+                    const related = e.relatedTarget as Node | null;
+                    if (related && (e.currentTarget as HTMLElement).contains(related)) return;
+                    setIsDragOverUncategorized(false);
+                  }}
+                  onDrop={e => {
+                    if (!e.dataTransfer.types.includes('text/fmsort-nodes') || categorySections.length === 0) return;
+                    e.preventDefault();
+                    setIsDragOverUncategorized(false);
+                    handleDropOnCategory(e, null);
+                  }}
+                >
+                  {uncategorizedNavNodes.map(n => renderTreeNode(n, 0))}
+                </div>
+
+                {/* 4. Folders sectioned by user-created categories */}
+                {categorySections.map(sec => (
+                  <div key={sec.category} className="drawer-category-section">
+                    <div
+                      className={`drawer-category-header ${dragOverCategory === sec.category ? 'is-drag-over' : ''}`}
+                      onClick={() => {
+                        if (renamingCategory === sec.category) return;
+                        setCollapsedCategories(prev => {
+                          const next = { ...prev, [sec.category]: !prev[sec.category] };
+                          try { localStorage.setItem('fmsort_collapsed_categories', JSON.stringify(next)); } catch {}
+                          return next;
+                        });
+                      }}
+                      onDoubleClick={e => {
+                        e.stopPropagation();
+                        setRenamingCategory(sec.category);
+                        setCategoryRenameDraft(sec.category);
+                      }}
+                      onDragOver={e => {
+                        if (!e.dataTransfer.types.includes('text/fmsort-nodes')) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'move';
+                        setDragOverCategory(sec.category);
+                      }}
+                      onDragLeave={e => {
+                        const related = e.relatedTarget as Node | null;
+                        if (related && (e.currentTarget as HTMLElement).contains(related)) return;
+                        setDragOverCategory(null);
+                      }}
+                      onDrop={e => {
+                        if (!e.dataTransfer.types.includes('text/fmsort-nodes')) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDragOverCategory(null);
+                        handleDropOnCategory(e, sec.category);
+                      }}
+                      title={`${sec.category} (${sec.nodes.length}) · Drag folders here · Double-click to rename`}
+                    >
+                      <div className="drawer-category-title-wrap">
+                        <span className={`drawer-category-chevron ${collapsedCategories[sec.category] ? 'collapsed' : ''}`}>
+                          ▾
+                        </span>
+                        {renamingCategory === sec.category ? (
+                          <input
+                            className="drawer-category-rename-input"
+                            autoFocus
+                            value={categoryRenameDraft}
+                            onClick={e => e.stopPropagation()}
+                            onMouseDown={e => e.stopPropagation()}
+                            onChange={e => setCategoryRenameDraft(e.target.value)}
+                            onFocus={e => e.currentTarget.select()}
+                            onKeyDown={e => {
+                              e.stopPropagation();
+                              if (e.key === 'Enter') handleRenameCategory(sec.category, categoryRenameDraft);
+                              else if (e.key === 'Escape') setRenamingCategory(null);
+                            }}
+                            onBlur={() => handleRenameCategory(sec.category, categoryRenameDraft)}
+                            aria-label={`Rename category ${sec.category}`}
+                          />
+                        ) : (
+                          <span className="drawer-category-title">{sec.category}</span>
+                        )}
+                        <span className="drawer-category-count">{sec.nodes.length}</span>
+                      </div>
+                      <div className="drawer-category-actions" onClick={e => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="drawer-category-add-btn"
+                          title={`Rename "${sec.category}"`}
+                          aria-label={`Rename category ${sec.category}`}
+                          onClick={() => {
+                            setRenamingCategory(sec.category);
+                            setCategoryRenameDraft(sec.category);
+                          }}
+                        >
+                          <Edit3 size={10} />
+                        </button>
+                        <button
+                          type="button"
+                          className="drawer-category-add-btn is-danger"
+                          title={`Delete "${sec.category}" (folders are kept)`}
+                          aria-label={`Delete category ${sec.category}`}
+                          onClick={() => handleDeleteCategory(sec.category)}
+                        >
+                          <Trash2 size={10} />
+                        </button>
+                        <button
+                          type="button"
+                          className="drawer-category-add-btn"
+                          title={`Create new crate in "${sec.category}"`}
+                          aria-label={`New crate in ${sec.category}`}
+                          onClick={() => {
+                            setNewContainerInitialCategory(sec.category);
+                            setNewContainerOpen(true);
+                          }}
+                        >
+                          <Plus size={11} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {!collapsedCategories[sec.category] && (
+                      <div className="drawer-category-children">
+                        {sec.nodes.length === 0 ? (
+                          <div className="drawer-category-empty-hint">
+                            No folders yet. Drag folders here.
+                          </div>
+                        ) : (
+                          sec.nodes.map(n => renderTreeNode(n, 0))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
+          </>
         )}
       </div>
     </div>
@@ -4246,13 +5765,13 @@ export const App: React.FC = () => {
         {/* Real Docked Library Sidebar (Left Dock) */}
         {treeDropdownOpen && libDockSide === 'left' && (
           <aside
-            className="docked-library-sidebar dock-left studio-glass-panel"
+            className={`docked-library-sidebar dock-left studio-glass-panel ${isInteracting ? 'is-interacting' : ''}`}
             ref={dropdownContainerRef}
             style={{ width: `${menuWidth}px` }}
           >
             {renderLibraryDrawerPanel(true)}
             <div
-              className="sidebar-dock-resize-handle handle-right"
+              className={`sidebar-dock-resize-handle handle-right ${isResizingDrawerRef.current ? 'is-resizing' : ''}`}
               onMouseDown={e => handleSidebarResizeStart(e, 'left')}
               title="Drag horizontally to resize sidebar"
             />
@@ -4261,8 +5780,145 @@ export const App: React.FC = () => {
 
         {/* Main Viewport: Scrollable Content + Docked Integrated Footer */}
         <div className="main-viewport">
+          {/* Top-Right Sticky Stack: Filter & Add Music Actions + Media Drawer Below */}
+          {(() => {
+            const addMusicWidth = addMusicRef.current?.getBoundingClientRect().width || 122;
+            const targetFilterWidth = isMcActive && mcWidth > 0 ? Math.max(180, Math.round(mcWidth - addMusicWidth - 8)) : null;
+            return (
+              <div
+                className={`top-right-sticky-stack ${isScrolled ? 'is-sticky-scrolled' : ''} ${isMcActive ? 'has-mc-active' : ''}`}
+                style={{
+                  '--mc-drawer-width': mcWidth ? `${mcWidth}px` : '560px',
+                  '--mc-filter-width': targetFilterWidth ? `${targetFilterWidth}px` : '430px',
+                } as React.CSSProperties}
+              >
+                {/* 1. Filter & Add Music Action Row (Anchored Top-Right) */}
+                <div className="top-right-actions-row">
+                  {/* Filter Box */}
+                  <div
+                    className="header-filter-box"
+                    style={targetFilterWidth ? { width: `${targetFilterWidth}px` } : undefined}
+                  >
+                    <Search size={13} className="header-filter-icon" />
+                    <input
+                      ref={filterInputRef}
+                      type="search"
+                      className="header-filter-input"
+                      placeholder="Filter page... (⌘F)"
+                      value={filterText}
+                      onChange={e => setFilterText(e.target.value)}
+                    />
+                    {filterText && (
+                      <button
+                        type="button"
+                        className="header-filter-clear-btn"
+                        onClick={() => setFilterText('')}
+                        title="Clear filter"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Add Music Button with [A] keybind (only for editable library crates) */}
+                  {!activeNode?.id.startsWith('discover:') && activeNode?.id !== SYSTEM_RECENTLY_PLAYED_ID && (
+                    <div className="header-add-music-container" ref={addMusicRef}>
+                      <button
+                        type="button"
+                        className={`header-add-music-btn ${addMusicMenuOpen ? 'active' : ''}`}
+                        onClick={() => setAddMusicMenuOpen(!addMusicMenuOpen)}
+                        title="Add Music (A)"
+                      >
+                        <Plus size={13} strokeWidth={2.4} />
+                        <span>Add Music</span>
+                        <kbd className="header-kbd">A</kbd>
+                        <ChevronDown size={11} className={`header-add-music-arrow ${addMusicMenuOpen ? 'open' : ''}`} />
+                      </button>
+
+                      {addMusicMenuOpen && (
+                        <div className="add-music-dropdown header-popover" style={{ right: 0, left: 'auto', top: 'calc(100% + 6px)', bottom: 'auto', minWidth: 260 }}>
+                          <button
+                            type="button"
+                            className="add-music-option"
+                            onClick={() => {
+                              setAddMusicMenuOpen(false);
+                              const targetId = selectedNode
+                                ? selectedNode.id
+                                : firstSelectedTrack
+                                  ? (firstSelectedTrack.parent_id || 'uncategorized')
+                                  : (activeNode?.id || 'uncategorized');
+                              setSearchInitialQuery('');
+                              setSearchInitialTargetNodeId(targetId);
+                              setImportModalOpen(true);
+                            }}
+                          >
+                            <div style={{ padding: 6, borderRadius: 6, background: '#1e3a5f', color: '#60a5fa', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <Sparkles size={16} />
+                            </div>
+                            <div style={{ flex: 1 }}>
+                              <div className="add-music-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <span>Search &amp; Import Releases</span>
+                                <kbd className="header-kbd">A</kbd>
+                              </div>
+                              <div className="add-music-desc">Search artists &amp; albums from Discogs 17.5M+ and Deezer</div>
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="add-music-option"
+                            onClick={() => {
+                              setAddMusicMenuOpen(false);
+                              setNewTrackOpen(true);
+                            }}
+                          >
+                            <div style={{ padding: 6, borderRadius: 6, background: '#143825', color: '#34d399', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <Plus size={16} />
+                            </div>
+                            <div>
+                              <div className="add-music-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <span>Add Track Manually</span>
+                                <kbd className="header-kbd">T</kbd>
+                              </div>
+                              <div className="add-music-desc">Enter custom track metadata, duration &amp; catalog tags</div>
+                            </div>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Settings Button in Header (matching header buttons design) */}
+                  <button
+                    type="button"
+                    className="header-settings-btn"
+                    onClick={() => setSettingsOpen(true)}
+                    title="Settings & Preferences (⌘,)"
+                    aria-label="Settings"
+                  >
+                    <Settings size={14} strokeWidth={2.2} />
+                  </button>
+                </div>
+
+                {/* 2. Media Control Drawer Slot (Resting below buttons, expands downwards smoothly) */}
+                {!appSettings.disableMusicPreviews && !appSettings.hideAlwaysOnUI && (
+                  <FloatingMediaDrawer
+                    deezerSession={deezerSession}
+                    onJumpToAlbum={handleJumpToAlbum}
+                    onNavigateToArtist={handleNavigateToArtist}
+                    onActiveChange={(active, width) => {
+                      setIsMcActive(active);
+                      if (width > 0) setMcWidth(width);
+                    }}
+                  />
+                )}
+              </div>
+            );
+          })()}
+
           <main
             className={`main-content-scroll ${dropTargetNodeId === 'empty-space' ? 'is-empty-drop-target' : ''}`}
+            onScroll={e => setIsScrolled(e.currentTarget.scrollTop > 15)}
             onDragOver={handleEmptySpaceDragOver}
             onDragLeave={handleEmptySpaceDragLeave}
             onDrop={handleEmptySpaceDrop}
@@ -4324,14 +5980,26 @@ export const App: React.FC = () => {
                     <div className="hero-nav-left">
                       {/* Breadcrumb path */}
                       <nav className="unified-crumbs" aria-label="Breadcrumb">
-                        <span
-                          className="crumb-link root-crumb"
-                          onClick={() => setTreeDropdownOpen(!treeDropdownOpen)}
-                          title="Toggle Library Navigation Drawer"
-                        >
-                          <Library size={13} style={{ marginRight: 4 }} />
-                          <span>Library</span>
-                        </span>
+                        {activeNode.id.startsWith('discover:') ? (
+                          <span
+                            className="crumb-link root-crumb"
+                            onClick={() => setCommandPaletteOpen(true)}
+                            title="Open Discover Search (⌘K)"
+                            style={{ color: '#818cf8', display: 'inline-flex', alignItems: 'center' }}
+                          >
+                            <Compass size={13} style={{ marginRight: 4 }} />
+                            <span>Discover</span>
+                          </span>
+                        ) : (
+                          <span
+                            className="crumb-link root-crumb"
+                            onClick={() => setTreeDropdownOpen(!treeDropdownOpen)}
+                            title="Toggle Library Navigation Drawer"
+                          >
+                            <Library size={13} style={{ marginRight: 4 }} />
+                            <span>Library</span>
+                          </span>
+                        )}
 
                         {activePath.map((item, idx) => {
                           const isLast = idx === activePath.length - 1;
@@ -4367,115 +6035,11 @@ export const App: React.FC = () => {
                       </nav>
                     </div>
 
-                    {/* Filter search and Add Music buttons placed on top across from breadcrumbs */}
-                    <div className="hero-top-actions-right">
-                      {/* Filter Box */}
-                      <div className="header-filter-box">
-                        <Search size={13} className="header-filter-icon" />
-                        <input
-                          ref={filterInputRef}
-                          type="search"
-                          className="header-filter-input"
-                          placeholder="Filter page... (⌘F)"
-                          value={filterText}
-                          onChange={e => setFilterText(e.target.value)}
-                        />
-                        {filterText && (
-                          <button
-                            type="button"
-                            className="header-filter-clear-btn"
-                            onClick={() => setFilterText('')}
-                            title="Clear filter"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Add Music Button with [A] keybind */}
-                      <div className="header-add-music-container" ref={addMusicRef}>
-                        <button
-                          type="button"
-                          className={`header-add-music-btn ${addMusicMenuOpen ? 'active' : ''}`}
-                          onClick={() => setAddMusicMenuOpen(!addMusicMenuOpen)}
-                          title="Add Music (A)"
-                        >
-                          <Plus size={13} strokeWidth={2.4} />
-                          <span>Add Music</span>
-                          <kbd className="header-kbd">A</kbd>
-                          <ChevronDown size={11} className={`header-add-music-arrow ${addMusicMenuOpen ? 'open' : ''}`} />
-                        </button>
-
-                        {addMusicMenuOpen && (
-                          <div className="add-music-dropdown header-popover" style={{ right: 0, left: 'auto', top: 'calc(100% + 6px)', bottom: 'auto', minWidth: 260 }}>
-                            <button
-                              type="button"
-                              className="add-music-option"
-                              onClick={() => {
-                                setAddMusicMenuOpen(false);
-                                const targetId = selectedNode
-                                  ? selectedNode.id
-                                  : firstSelectedTrack
-                                    ? (firstSelectedTrack.parent_id || 'uncategorized')
-                                    : (activeNode?.id || 'uncategorized');
-                                setSearchInitialQuery('');
-                                setSearchInitialTargetNodeId(targetId);
-                                setImportModalOpen(true);
-                              }}
-                            >
-                              <div style={{ padding: 6, borderRadius: 6, background: '#1e3a5f', color: '#60a5fa', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                <Sparkles size={16} />
-                              </div>
-                              <div style={{ flex: 1 }}>
-                                <div className="add-music-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                  <span>Search &amp; Import Releases</span>
-                                  <kbd className="header-kbd">A</kbd>
-                                </div>
-                                <div className="add-music-desc">Search artists &amp; albums from Discogs 17.5M+ and Deezer</div>
-                              </div>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="add-music-option"
-                              onClick={() => {
-                                setAddMusicMenuOpen(false);
-                                handleOpenTuneImport(selectedNode || activeNode);
-                              }}
-                            >
-                              <div style={{ padding: 6, borderRadius: 6, background: '#164e63', color: '#22d3ee', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                <FileText size={16} />
-                              </div>
-                              <div style={{ flex: 1 }}>
-                                <div className="add-music-title">Import Tune My Music (.csv)</div>
-                                <span style={{ fontSize: 10, padding: '1px 5px', borderRadius: 3, background: 'rgba(34,211,238,0.15)', color: '#22d3ee', fontWeight: 600 }}>CSV</span>
-                              </div>
-                              <div className="add-music-desc">Smart import playlists with Deezer &amp; Discogs connection</div>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="add-music-option"
-                              onClick={() => {
-                                setAddMusicMenuOpen(false);
-                                setNewTrackOpen(true);
-                              }}
-                            >
-                              <div style={{ padding: 6, borderRadius: 6, background: '#143825', color: '#34d399', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                <Plus size={16} />
-                              </div>
-                              <div>
-                                <div className="add-music-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                  <span>Add Track Manually</span>
-                                  <kbd className="header-kbd">T</kbd>
-                                </div>
-                                <div className="add-music-desc">Enter custom track metadata, duration &amp; catalog tags</div>
-                              </div>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                    {/* Spacer for sticky top-right action stack so breadcrumbs do not collide */}
+                    <div
+                      className={`hero-top-actions-spacer ${isMcActive ? 'is-expanded' : ''}`}
+                      style={isMcActive && mcWidth ? { minWidth: `min(${mcWidth}px, 48%)` } : undefined}
+                    />
                   </div>
 
                   {/* 2. MAIN HERO CONTENT: Left side is Title & Meta; Right side is Actions across from title */}
@@ -4483,7 +6047,7 @@ export const App: React.FC = () => {
                     <div className="hero-main-left">
                       <CoverArt
                         id={activeNode.id}
-                        src={activeNode.type === 'Folder' ? null : (activeNode.cover_url || activeNode.tracks?.[0]?.cover_url || (activeNode.type === 'Artist' ? artistProfile?.picture : null) || heroBackdrop)}
+                        src={activeNode.type === 'Folder' || activeNode.type === 'Playlist' ? (activeNode.cover_url || null) : (activeNode.cover_url || activeNode.tracks?.[0]?.cover_url || (activeNode.type === 'Artist' ? artistProfile?.picture : null) || heroBackdrop)}
                         alt={activeNode.name}
                         size={92}
                         type={activeNode.type === 'Artist' ? 'artist' : activeNode.type === 'Playlist' ? 'playlist' : activeNode.type === 'Folder' ? 'folder' : 'album'}
@@ -4493,6 +6057,48 @@ export const App: React.FC = () => {
                       <div className="active-hero-meta">
                         <div className="active-hero-badge-row">
                           <span className="active-hero-badge">{activeNode.type.toUpperCase()}</span>
+                          {activeNode.id.startsWith('discover:') && activeNode.type !== 'Artist' && (
+                            <span
+                              className="active-hero-badge"
+                              style={{
+                                background: 'rgba(99, 102, 241, 0.2)',
+                                color: '#a5b4fc',
+                                border: '1px solid rgba(99, 102, 241, 0.35)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                              }}
+                            >
+                              <Compass size={11} />
+                              <span>DISCOVER</span>
+                            </span>
+                          )}
+                          {activeNode.id.startsWith('discover:') && (
+                            <button
+                              type="button"
+                              className="save-discover-btn"
+                              onClick={handleSaveDiscoverToLibrary}
+                              disabled={savingDiscover}
+                              style={{
+                                background: '#4f46e5',
+                                color: '#fff',
+                                border: 'none',
+                                borderRadius: 5,
+                                padding: '2px 9px',
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: savingDiscover ? 'wait' : 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                marginLeft: 4,
+                              }}
+                              title="Import and save this release to your local library"
+                            >
+                              <Plus size={11} strokeWidth={2.5} />
+                              <span>{savingDiscover ? 'Saving...' : 'Save to Library'}</span>
+                            </button>
+                          )}
                           {completionActiveForActive && isActiveAlbum && isActiveAlbumCompleted && (
                             <button
                               type="button"
@@ -4531,7 +6137,7 @@ export const App: React.FC = () => {
                               {activeFlatTracks.length > 0 && <span> · {fmtTotalRuntime(activeFlatTracks)}</span>}
                             </>
                           )}
-                          {activeFlatTracks.some(t => !t.isrc || t.isrc === '—') && (
+                          {activeNode.type !== 'Artist' && activeFlatTracks.some(t => !t.isrc || t.isrc === '—') && (
                             <>
                               <span> · </span>
                               <button
@@ -4557,6 +6163,60 @@ export const App: React.FC = () => {
                               </button>
                             </>
                           )}
+                          {/* Sync Tracklist & Deduplicate for Library Albums */}
+                          {activeNode.type === 'Album' && !activeNode.id.startsWith('discover:') && (
+                            <>
+                              <span> · </span>
+                              <button
+                                type="button"
+                                onClick={() => handleSyncAlbumTracklist()}
+                                disabled={syncingTracklist}
+                                title="Fetch official complete tracklist from Deezer, sync track numbers 1..N, fill missing tracks, and verify metadata"
+                                style={{
+                                  background: 'rgba(255, 255, 255, 0.08)',
+                                  border: '1px solid rgba(255, 255, 255, 0.15)',
+                                  borderRadius: 4,
+                                  padding: '1px 8px',
+                                  color: '#e4e4e7',
+                                  fontSize: 11,
+                                  cursor: syncingTracklist ? 'wait' : 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                }}
+                              >
+                                {syncingTracklist ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
+                                <span>{syncingTracklist ? 'Syncing...' : 'Sync Tracklist'}</span>
+                              </button>
+
+                              {activeAlbumHasDuplicates && (
+                                <>
+                                  <span> · </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeduplicateAlbum()}
+                                    disabled={deduplicatingAlbumState}
+                                    title="Remove duplicate tracks and clean up track sequence"
+                                    style={{
+                                      background: 'rgba(245, 158, 11, 0.15)',
+                                      border: '1px solid rgba(245, 158, 11, 0.3)',
+                                      borderRadius: 4,
+                                      padding: '1px 8px',
+                                      color: '#fbbf24',
+                                      fontSize: 11,
+                                      cursor: deduplicatingAlbumState ? 'wait' : 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                    }}
+                                  >
+                                    {deduplicatingAlbumState ? <Loader2 size={11} className="animate-spin" /> : <Layers size={11} />}
+                                    <span>{deduplicatingAlbumState ? 'Deduplicating...' : 'Deduplicate'}</span>
+                                  </button>
+                                </>
+                              )}
+                            </>
+                          )}
                           {activeNode.type === 'Artist' && (
                             <>
                               <span> · </span>
@@ -4569,17 +6229,6 @@ export const App: React.FC = () => {
                                 <Info size={11} />
                                 <span>Artist Info</span>
                                 {artistInfoExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-                              </button>
-                              <span> · </span>
-                              <button
-                                type="button"
-                                className={`artist-info-toggle-pill ${showArtistSuggestions ? 'active' : ''}`}
-                                onClick={() => setShowArtistSuggestions(prev => !prev)}
-                                title="Show suggested releases & discography"
-                              >
-                                <Sparkles size={11} />
-                                <span>Suggested Releases</span>
-                                {showArtistSuggestions ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
                               </button>
                             </>
                           )}
@@ -4599,43 +6248,6 @@ export const App: React.FC = () => {
                 </div>
               ); })()}
 
-            {/* Suggested Releases & Discography for Artists (integrated onto all artist pages, auto-collapsed) */}
-            {activeNode.type === 'Artist' && (
-              <div className="artist-discography-section">
-                <div className="artist-discography-toggle-bar">
-                  <button
-                    type="button"
-                    className={`artist-discography-toggle-btn ${showArtistSuggestions ? 'expanded' : ''}`}
-                    onClick={() => setShowArtistSuggestions(prev => !prev)}
-                    title={showArtistSuggestions ? 'Collapse suggested releases' : 'Expand suggested releases'}
-                  >
-                    <div className="discography-toggle-left">
-                      <Sparkles size={14} className="discography-toggle-icon" />
-                      <span className="discography-toggle-title">Suggested Releases &amp; Discography</span>
-                    </div>
-                    <div className="discography-toggle-right">
-                      <span className="discography-toggle-hint">
-                        {showArtistSuggestions ? 'Hide Catalog' : 'Explore Catalog'}
-                      </span>
-                      {showArtistSuggestions ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                    </div>
-                  </button>
-                </div>
-
-                {showArtistSuggestions && (
-                  <div className="artist-discography-content-wrap">
-                    <ArtistProjectsSuggestions
-                      artistNode={activeNode}
-                      onImportProject={handleImportSuggestedProject}
-                      onFinishImport={() => loadTree(activeNode.id)}
-                      onOpenSearchModal={() => setImportModalOpen(true)}
-                      onNewTrack={() => setNewTrackOpen(true)}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-
             {/* Table */}
             <div
               className={`tw ${dropTargetNodeId === 'empty-space' ? 'is-empty-drop-target' : ''}`}
@@ -4644,6 +6256,26 @@ export const App: React.FC = () => {
               onDrop={handleEmptySpaceDrop}
             >
                 <table>
+                  <colgroup>
+                    {COLUMNS.filter(c => visibleColumns[c.key]).map(col => {
+                      let colWidth: string | undefined;
+                      if (col.key === 'track_no') colWidth = '38px';
+                      else if (col.key === 'title') colWidth = '32%';
+                      else if (col.key === 'artist') colWidth = '22%';
+                      else if (col.key === 'album') colWidth = '22%';
+                      else if (col.key === 'year') colWidth = '52px';
+                      else if (col.key === 'format') colWidth = '62px';
+                      else if (col.key === 'cat') colWidth = '86px';
+                      else if (col.key === 'bc') colWidth = '86px';
+                      else if (col.key === 'mbid') colWidth = '76px';
+                      else if (col.key === 'isrc') colWidth = '92px';
+                      else if (col.key === 'len') colWidth = '54px';
+                      else if (col.key === 'bpm') colWidth = '48px';
+                      else if (col.key === 'key') colWidth = '46px';
+                      return <col key={col.key} style={colWidth ? { width: colWidth } : undefined} />;
+                    })}
+                    <col style={{ width: '36px' }} />
+                  </colgroup>
                   <thead>
                     <tr>
                       {COLUMNS.filter(c => visibleColumns[c.key]).map(col => {
@@ -4652,6 +6284,7 @@ export const App: React.FC = () => {
                           <th
                             key={col.key}
                             onClick={() => handleSort(col.key)}
+                            style={col.key === 'track_no' ? { textAlign: 'right', paddingRight: 10, width: 38 } : undefined}
                           >
                             {col.label}
                             {isSorted && (sortConfig.direction === 'asc' ? ' ↑' : ' ↓')}
@@ -4747,6 +6380,37 @@ export const App: React.FC = () => {
                           );
                         }
 
+                        if (activeNode.id === SYSTEM_RECENTLY_PLAYED_ID) {
+                          return (
+                            <tr>
+                              <td
+                                colSpan={COLUMNS.filter(c => visibleColumns[c.key]).length + 1}
+                                style={{ padding: '60px 20px', color: 'var(--mu)', textAlign: 'center' }}
+                              >
+                                <div style={{ maxWidth: 420, margin: '0 auto', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                                  <Radio size={36} style={{ color: '#38bdf8', marginBottom: 12 }} />
+                                  <div style={{ fontWeight: 600, fontSize: 15, color: '#f4f4f5', marginBottom: 6 }}>
+                                    No Recently Played Tracks
+                                  </div>
+                                  <p style={{ fontSize: 13, margin: '0 0 16px', lineHeight: 1.4, color: '#a1a1aa' }}>
+                                    Sync your Deezer listening history to populate this smart crate with all your recently played tracks.
+                                  </p>
+                                  <button
+                                    type="button"
+                                    className="p"
+                                    onClick={handleSyncDeezerRecentlyPlayed}
+                                    disabled={isSyncingHistory}
+                                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                                  >
+                                    {isSyncingHistory ? <Loader2 size={13} className="spin" /> : <RotateCcw size={13} />}
+                                    <span>{isSyncingHistory ? 'Syncing History...' : 'Sync Deezer History Now'}</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
                         if (activeNode.type === 'Folder') {
                           return (
                             <tr>
@@ -4789,28 +6453,35 @@ export const App: React.FC = () => {
                                     {activeNode.name} has no content yet
                                   </div>
                                   <div style={{ display: 'flex', gap: 8 }}>
-                                    <button
-                                      type="button"
-                                      className="p"
-                                      onClick={() => setShowArtistSuggestions(true)}
-                                    >
-                                      <Sparkles size={13} />
-                                      <span>Explore Suggested Releases</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setImportModalOpen(true)}
-                                    >
-                                      <Search size={13} />
-                                      <span>Search Catalog</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setNewTrackOpen(true)}
-                                    >
-                                      <Plus size={13} />
-                                      <span>Add Track</span>
-                                    </button>
+                                    {activeNode.id.startsWith('discover:') ? (
+                                      <button
+                                        type="button"
+                                        className="p"
+                                        onClick={handleSaveDiscoverToLibrary}
+                                        disabled={savingDiscover}
+                                      >
+                                        <Plus size={13} />
+                                        <span>Save Artist to Library</span>
+                                      </button>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="p"
+                                          onClick={() => setImportModalOpen(true)}
+                                        >
+                                          <Search size={13} />
+                                          <span>Search Catalog</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setNewTrackOpen(true)}
+                                        >
+                                          <Plus size={13} />
+                                          <span>Add Track</span>
+                                        </button>
+                                      </>
+                                    )}
                                   </div>
                                 </div>
                               </td>
@@ -4880,17 +6551,50 @@ export const App: React.FC = () => {
         {/* Real Docked Library Sidebar (Right Dock) */}
         {treeDropdownOpen && libDockSide === 'right' && (
           <aside
-            className="docked-library-sidebar dock-right studio-glass-panel"
+            className={`docked-library-sidebar dock-right studio-glass-panel ${isInteracting ? 'is-interacting' : ''}`}
             ref={dropdownContainerRef}
             style={{ width: `${menuWidth}px` }}
           >
             {renderLibraryDrawerPanel(true)}
             <div
-              className="sidebar-dock-resize-handle handle-left"
+              className={`sidebar-dock-resize-handle handle-left ${isResizingDrawerRef.current ? 'is-resizing' : ''}`}
               onMouseDown={e => handleSidebarResizeStart(e, 'right')}
               title="Drag horizontally to resize sidebar"
             />
           </aside>
+        )}
+
+        {/* Music Search Slide-in Sidebar (Right Side) */}
+        {importModalOpen && (
+          <ErrorBoundary
+            componentName="Music Search Sidebar"
+            onReset={() => setImportModalOpen(false)}
+          >
+            <HybridSearchModal
+              isOpen={importModalOpen}
+              onClose={() => {
+                setImportModalOpen(false);
+                setSearchInitialQuery('');
+                setSearchInitialTargetNodeId('');
+                try {
+                  const url = new URL(window.location.href);
+                  if (url.searchParams.has('sear')) {
+                    url.searchParams.delete('sear');
+                    window.history.replaceState(window.history.state, '', url.pathname + (url.search || '') + url.hash);
+                  }
+                } catch {}
+              }}
+              currentNode={selectedNode || activeNode}
+              allTreeNodes={tree}
+              initialQuery={searchInitialQuery}
+              initialTargetNodeId={searchInitialTargetNodeId}
+              onImportSuccess={newDestId => {
+                loadTree(activeNodeId || newDestId);
+              }}
+              lockFloatingElements={appSettings.lockFloatingElements}
+              disableMusicPreviews={appSettings.disableMusicPreviews}
+            />
+          </ErrorBoundary>
         )}
       </div>
 
@@ -4898,6 +6602,12 @@ export const App: React.FC = () => {
       <TrackEditDrawer
         track={activeTrack}
         isOpen={activeTrack !== null}
+        readOnly={
+          activeTrack?.node_id === SYSTEM_RECENTLY_PLAYED_ID ||
+          activeNode?.id === SYSTEM_RECENTLY_PLAYED_ID ||
+          Boolean(activeTrack?.node_id?.startsWith('discover:')) ||
+          (activeTrack?.id !== undefined && activeTrack.id < 0)
+        }
         onClose={() => setActiveTrack(null)}
         onTrackUpdated={() => loadTree(activeNodeId)}
         onTrackDeleted={() => {
@@ -4907,53 +6617,15 @@ export const App: React.FC = () => {
         isDlinked={isDlinked}
         isPlaying={playerState.isPlaying && playerState.currentTrack?.id === activeTrack?.id}
         onPlay={t => playerService.playTrack(t, undefined, deezerSession?.arl)}
+        onShareTrack={handleOpenShareTrack}
       />
 
-      {/* Hybrid Search & Import Modal (Discogs + Deezer + MusicBrainz) */}
-      <ErrorBoundary
-        componentName="Music Search Modal"
-        onReset={() => setImportModalOpen(false)}
-      >
-        <HybridSearchModal
-          isOpen={importModalOpen}
-          onClose={() => {
-            setImportModalOpen(false);
-            setSearchInitialQuery('');
-            setSearchInitialTargetNodeId('');
-            try {
-              const url = new URL(window.location.href);
-              if (url.searchParams.has('sear')) {
-                url.searchParams.delete('sear');
-                window.history.replaceState(window.history.state, '', url.pathname + (url.search || '') + url.hash);
-              }
-            } catch {}
-          }}
-          currentNode={selectedNode || activeNode}
-          allTreeNodes={tree}
-          initialQuery={searchInitialQuery}
-          initialTargetNodeId={searchInitialTargetNodeId}
-          onImportSuccess={newDestId => {
-            loadTree(activeNodeId || newDestId);
-          }}
-        />
-      </ErrorBoundary>
-
-      {/* Tune My Music Import Modal */}
-      <ErrorBoundary
-        componentName="Tune My Music Import Modal"
-        onReset={() => setTuneImportOpen(false)}
-      >
-        <TuneMyMusicImportModal
-          isOpen={tuneImportOpen}
-          onClose={() => setTuneImportOpen(false)}
-          currentNode={tuneImportTargetNode || selectedNode || activeNode}
-          allTreeNodes={tree}
-          onImportSuccess={destId => {
-            loadTree(destId);
-            showToast('Tune My Music import completed');
-          }}
-        />
-      </ErrorBoundary>
+      {/* Streaming Platform Share Modal */}
+      <ShareModal
+        isOpen={shareModalOpen}
+        target={shareTarget}
+        onClose={() => setShareModalOpen(false)}
+      />
 
       {/* Command Palette */}
       <CommandPaletteModal
@@ -4961,24 +6633,26 @@ export const App: React.FC = () => {
         onClose={() => setCommandPaletteOpen(false)}
         allTreeNodes={tree}
         onSelectNode={selectNode}
+        onSelectDiscoverItem={handleSelectDiscoverItem}
         deezerSession={deezerSession}
         onLinkArl={handleLinkArl}
         onUnlinkDeezer={handleUnlinkDeezer}
       />
 
-      {/* Floating Media Control Drawer (Only shown to dlink'd users when music is actively playing) */}
-      {isDlinked && (
-        <FloatingMediaDrawer deezerSession={deezerSession} />
-      )}
 
-      {/* New Container Modal */}
       <NewContainerModal
         isOpen={newContainerOpen}
-        onClose={() => setNewContainerOpen(false)}
+        onClose={() => {
+          setNewContainerOpen(false);
+          setNewContainerInitialCategory(undefined);
+        }}
         currentNode={activeNode}
         allTreeNodes={tree}
+        availableCategories={allAvailableCategories}
+        initialCategory={newContainerInitialCategory}
         onCreated={newNodeId => {
           loadTree(newNodeId);
+          setNewContainerInitialCategory(undefined);
         }}
       />
 
@@ -5012,13 +6686,14 @@ export const App: React.FC = () => {
 
       {/* Edit Container Modal */}
       <NodeEditModal
-        node={nodeToEdit || activeNode}
+        node={nodeToEdit || activeNode || null}
         isOpen={nodeEditOpen}
         onClose={() => {
           setNodeEditOpen(false);
           setNodeToEdit(null);
         }}
         allTreeNodes={tree}
+        availableCategories={allAvailableCategories}
         onUpdated={newId => {
           setNodeToEdit(null);
           loadTree(newId);
@@ -5039,6 +6714,12 @@ export const App: React.FC = () => {
         onOpenExport={() => setBackupOpen(true)}
         isAppInstalled={isAppInstalled}
         onInstallApp={handleInstallApp}
+        settings={appSettings}
+        onUpdateSetting={handleUpdateAppSetting}
+        deezerSession={deezerSession}
+        onLinkArl={handleLinkArl}
+        onUnlinkDeezer={handleUnlinkDeezer}
+        onTriggerSyncRecentlyPlayed={handleSyncDeezerRecentlyPlayed}
       />
 
       {/* Custom Right-Click Context Menu */}
@@ -5064,6 +6745,7 @@ export const App: React.FC = () => {
         onBatchDeleteTracks={handleBatchDeleteTracksAction}
         onSelectNode={node => selectNode(node)}
         onOpenInNewWorkspace={openInNewWorkspace}
+        onSaveDiscoverToLibrary={handleSaveDiscoverToLibrary}
         onImportArtistDiscography={handleImportArtistDiscographyAction}
         onAddMusicToNode={node => {
           setSelectedNodeId(node.id);
@@ -5085,17 +6767,21 @@ export const App: React.FC = () => {
         }}
         onDeleteNode={handleDeleteNodeAction}
         onBatchDeleteNodes={handleBatchDeleteNodesAction}
+        onSetNodeCategory={handleSetNodeCategory}
+        onBatchSetNodeCategory={handleBatchSetNodeCategory}
+        availableCategories={allAvailableCategories}
         onRefreshArtwork={handleRefreshArtworkAction}
         onBatchRefreshArtwork={handleBatchRefreshArtworkAction}
         onResolveNodeIsrcs={handleResolveNodeIsrcsAction}
         onBatchResolveNodeIsrcs={handleBatchResolveNodeIsrcsAction}
+        onSyncAlbumTracklist={handleSyncAlbumTracklist}
+        onDeduplicateAlbum={handleDeduplicateAlbum}
         onOpenImport={() => {
           const target = selectedNode ? selectedNode.id : 'uncategorized';
           setSearchInitialQuery('');
           setSearchInitialTargetNodeId(target);
           setImportModalOpen(true);
         }}
-        onOpenTuneImport={handleOpenTuneImport}
         onOpenNewTrack={() => setNewTrackOpen(true)}
         onOpenNewContainer={() => setNewContainerOpen(true)}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
@@ -5108,6 +6794,10 @@ export const App: React.FC = () => {
         clipboard={clipboard}
         onCopyItems={copySelectedItems}
         onPasteItems={pasteClipboard}
+        onSyncDeezerRecentlyPlayed={handleSyncDeezerRecentlyPlayed}
+        onShareItem={handleOpenShare}
+        activeNodeId={activeNodeId}
+        activeNode={activeNode}
       />
 
       {/* 1. Detached-but-Connected Floating Library Window (When libDockSide === 'floating') */}
@@ -5260,34 +6950,23 @@ export const App: React.FC = () => {
                 {/* Track-specific actions */}
                 {selectedTrackIds.size > 0 && (
                   <>
-                    <button
-                      type="button"
-                      className="selection-action-btn"
-                      onClick={() => {
-                        if (firstSelectedTrack) setActiveTrack(firstSelectedTrack);
-                      }}
-                      title="Edit metadata (E)"
-                    >
-                      <Edit3 size={13} />
-                      <span>Edit</span>
-                      <kbd className="selection-kbd">E</kbd>
-                    </button>
+                    {activeNode?.id !== SYSTEM_RECENTLY_PLAYED_ID && (
+                      <button
+                        type="button"
+                        className="selection-action-btn"
+                        onClick={() => setMoveTracksOpen(true)}
+                        title="Move selected tracks (M)"
+                      >
+                        <FolderInput size={13} />
+                        <span>Move</span>
+                        <kbd className="selection-kbd">M</kbd>
+                      </button>
+                    )}
 
                     <button
                       type="button"
                       className="selection-action-btn"
-                      onClick={() => setMoveTracksOpen(true)}
-                      title="Move selected tracks (M)"
-                    >
-                      <FolderInput size={13} />
-                      <span>Move</span>
-                      <kbd className="selection-kbd">M</kbd>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="selection-action-btn"
-                      onClick={() => copySelectedItems(undefined, Array.from(selectedTrackIds), 'copy')}
+                      onClick={() => copySelectedItems('copy')}
                       title="Copy tracks to clipboard (⌘C)"
                     >
                       <Copy size={13} />
@@ -5295,39 +6974,55 @@ export const App: React.FC = () => {
                       <kbd className="selection-kbd">⌘C</kbd>
                     </button>
 
-                    <button
-                      type="button"
-                      className="selection-action-btn"
-                      onClick={() => {
-                        if (selectedTrackIds.size === 1 && firstSelectedTrack) {
-                          handleResolveIsrcAction(firstSelectedTrack);
-                        } else {
-                          handleBatchResolveIsrcAction();
-                        }
-                      }}
-                      title="Resolve ISRCs with Deezer/MusicBrainz (R)"
-                    >
-                      <Sparkles size={13} />
-                      <span>ISRCs</span>
-                      <kbd className="selection-kbd">R</kbd>
-                    </button>
+                    {selectedTrackIds.size === 1 && firstSelectedTrack && (
+                      <button
+                        type="button"
+                        className="selection-action-btn"
+                        onClick={() => handleOpenShareTrack(firstSelectedTrack)}
+                        title="Share track"
+                      >
+                        <Share2 size={13} />
+                        <span>Share</span>
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      className="selection-action-btn is-danger"
-                      onClick={() => {
-                        if (selectedTrackIds.size === 1 && firstSelectedTrack) {
-                          handleDeleteTrackAction(firstSelectedTrack);
-                        } else {
-                          handleBatchDeleteTracksAction();
-                        }
-                      }}
-                      title="Delete selected tracks (Backspace / ⌦)"
-                    >
-                      <Trash2 size={13} />
-                      <span>Delete</span>
-                      <kbd className="selection-kbd">⌫</kbd>
-                    </button>
+                    {activeNode?.id !== SYSTEM_RECENTLY_PLAYED_ID && (
+                      <button
+                        type="button"
+                        className="selection-action-btn"
+                        onClick={() => {
+                          if (selectedTrackIds.size === 1 && firstSelectedTrack) {
+                            handleResolveIsrcAction(firstSelectedTrack);
+                          } else {
+                            handleBatchResolveIsrcAction();
+                          }
+                        }}
+                        title="Resolve ISRCs with Deezer/MusicBrainz (R)"
+                      >
+                        <Sparkles size={13} />
+                        <span>ISRCs</span>
+                        <kbd className="selection-kbd">R</kbd>
+                      </button>
+                    )}
+
+                    {activeNode?.id !== SYSTEM_RECENTLY_PLAYED_ID && (
+                      <button
+                        type="button"
+                        className="selection-action-btn is-danger"
+                        onClick={() => {
+                          if (selectedTrackIds.size === 1 && firstSelectedTrack) {
+                            handleDeleteTrackAction(firstSelectedTrack);
+                          } else {
+                            handleBatchDeleteTracksAction();
+                          }
+                        }}
+                        title="Delete selected tracks (Backspace / ⌦)"
+                      >
+                        <Trash2 size={13} />
+                        <span>Delete</span>
+                        <kbd className="selection-kbd">⌫</kbd>
+                      </button>
+                    )}
                   </>
                 )}
 
@@ -5376,7 +7071,7 @@ export const App: React.FC = () => {
                       </button>
                     )}
 
-                    {selectedNode && (
+                    {selectedNode && selectedNode.id !== SYSTEM_RECENTLY_PLAYED_ID && (
                       <button
                         type="button"
                         className="selection-action-btn"
@@ -5395,7 +7090,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="selection-action-btn"
-                      onClick={() => copySelectedItems(Array.from(selectedNodeIds), undefined, 'copy')}
+                      onClick={() => copySelectedItems('copy')}
                       title="Copy container (⌘C)"
                     >
                       <Copy size={13} />
@@ -5403,23 +7098,25 @@ export const App: React.FC = () => {
                       <kbd className="selection-kbd">⌘C</kbd>
                     </button>
 
-                    <button
-                      type="button"
-                      className="selection-action-btn is-danger"
-                      onClick={() => {
-                        const nodesToDelete = allContainers.filter(n => selectedNodeIds.has(n.id));
-                        if (nodesToDelete.length === 1) {
-                          handleDeleteNodeAction(nodesToDelete[0]);
-                        } else {
-                          handleBatchDeleteNodesAction(nodesToDelete);
-                        }
-                      }}
-                      title="Delete container(s) (Backspace / ⌦)"
-                    >
-                      <Trash2 size={13} />
-                      <span>Delete</span>
-                      <kbd className="selection-kbd">⌫</kbd>
-                    </button>
+                    {(!selectedNode || selectedNode.id !== SYSTEM_RECENTLY_PLAYED_ID) && !selectedNodeIds.has(SYSTEM_RECENTLY_PLAYED_ID) && (
+                      <button
+                        type="button"
+                        className="selection-action-btn is-danger"
+                        onClick={() => {
+                          const nodesToDelete = allContainers.filter(n => selectedNodeIds.has(n.id) && n.id !== SYSTEM_RECENTLY_PLAYED_ID);
+                          if (nodesToDelete.length === 1 && nodesToDelete[0]) {
+                            handleDeleteNodeAction(nodesToDelete[0]);
+                          } else if (nodesToDelete.length > 1) {
+                            handleBatchDeleteNodesAction(nodesToDelete);
+                          }
+                        }}
+                        title="Delete container(s) (Backspace / ⌦)"
+                      >
+                        <Trash2 size={13} />
+                        <span>Delete</span>
+                        <kbd className="selection-kbd">⌫</kbd>
+                      </button>
+                    )}
                   </>
                 )}
               </div>
@@ -5453,18 +7150,9 @@ export const App: React.FC = () => {
             ../
           </button>
 
-          {/* Settings Button (Moved next to lib drawer button) */}
-          <button
-            type="button"
-            className="workspace-dock-settings-btn"
-            onClick={() => setSettingsOpen(true)}
-            title="Application & Library Settings (⌘,)"
-            aria-label="Settings"
-          >
-            <Settings size={13} />
-          </button>
-
-          <div className="drawer-dock-divider" />
+          {!appSettings.disableWorkspaces && (
+            <>
+              <div className="drawer-dock-divider" />
 
           {/* Workspace Chips List */}
           <div
@@ -5621,6 +7309,55 @@ export const App: React.FC = () => {
                     <div style={{ color: 'var(--mu)', padding: '24px 12px', fontSize: 12, textAlign: 'center' }}>
                       No matching crates or folders found
                     </div>
+                  ) : isSectionByCategory && !workspacePickerSearch.trim() ? (
+                    <>
+                      {systemNavNodes.length > 0 && (
+                        <div className="drawer-system-section">
+                          {systemNavNodes.map(n => renderPickerTreeNode(n, 0))}
+                        </div>
+                      )}
+                      {pinnedNavNodes.length > 0 && (
+                        <div className="drawer-pinned-section">
+                          {pinnedNavNodes.map(n => renderPickerTreeNode(n, 0))}
+                        </div>
+                      )}
+                      {(systemNavNodes.length > 0 || pinnedNavNodes.length > 0) && (uncategorizedNavNodes.length > 0 || categorySections.length > 0) && (
+                        <div className="drawer-section-divider" />
+                      )}
+                      {uncategorizedNavNodes.map(n => renderPickerTreeNode(n, 0))}
+                      {/* Category sections */}
+                      {categorySections.map(sec => (
+                        <div key={`ws-cat-${sec.category}`} className="drawer-category-section">
+                          <div
+                            className="drawer-category-header"
+                            onClick={() => {
+                              setCollapsedCategories(prev => {
+                                const next = { ...prev, [sec.category]: !prev[sec.category] };
+                                try { localStorage.setItem('fmsort_collapsed_categories', JSON.stringify(next)); } catch {}
+                                return next;
+                              });
+                            }}
+                          >
+                            <div className="drawer-category-title-wrap">
+                              <span className={`drawer-category-chevron ${collapsedCategories[sec.category] ? 'collapsed' : ''}`}>
+                                ▾
+                              </span>
+                              <span className="drawer-category-title">{sec.category}</span>
+                              <span className="drawer-category-count">{sec.nodes.length}</span>
+                            </div>
+                          </div>
+                          {!collapsedCategories[sec.category] && (
+                            <div className="drawer-category-children">
+                              {sec.nodes.length === 0 ? (
+                                <div className="drawer-category-empty-hint">No crates in this category</div>
+                              ) : (
+                                sec.nodes.map(n => renderPickerTreeNode(n, 0))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </>
                   ) : (
                     filteredPickerNodes.map(n => renderPickerTreeNode(n, 0))
                   )}
@@ -5628,8 +7365,10 @@ export const App: React.FC = () => {
               </div>
             )}
           </div>
-        </div>
-      </div>
-    </>
+        </>
+      )}
+    </div>
+  </div>
+</>
   );
 };

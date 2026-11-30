@@ -5,11 +5,15 @@ import type { Migration } from './types';
 import { migration001 } from './001_initial_schema';
 import { migration002 } from './002_accounts_and_auth';
 import { migration003 } from './003_cloud_sync_metadata';
+import { migration004 } from './004_node_categories_and_system';
+import { migration005 } from './005_system_items_and_play_log';
 
 export const allMigrations: Migration[] = [
   migration001,
   migration002,
   migration003,
+  migration004,
+  migration005,
 ];
 
 export interface MigrationSummary {

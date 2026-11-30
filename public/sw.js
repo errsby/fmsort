@@ -1,13 +1,13 @@
 // FMSort Service Worker
-const CACHE_NAME = 'fmsort-app-v1';
+const CACHE_NAME = 'fmsort-app-v2';
 const PRECACHE_ASSETS = [
-  '/',
-  '/index.html',
-  '/manifest.json',
-  '/icon.svg',
-  '/icon-192.png',
-  '/icon-512.png',
-  '/apple-touch-icon.png'
+  './',
+  './index.html',
+  './manifest.json',
+  './icon.svg',
+  './icon-192.png',
+  './icon-512.png',
+  './apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {
@@ -29,8 +29,10 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Let API requests pass directly through
-  if (event.request.url.includes('/api/')) {
+  const url = new URL(event.request.url);
+
+  // Let API requests and cross-origin requests pass directly through
+  if (url.origin !== self.location.origin || url.pathname.includes('/api/')) {
     return;
   }
 
@@ -52,7 +54,7 @@ self.addEventListener('fetch', (event) => {
             return cachedResponse;
           }
           if (event.request.mode === 'navigate') {
-            return caches.match('/index.html');
+            return caches.match('./index.html');
           }
         });
       })

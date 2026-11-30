@@ -49,6 +49,8 @@ interface Props {
   onImportSuccess: (destNodeId: string) => void;
   initialQuery?: string;
   initialTargetNodeId?: string;
+  lockFloatingElements?: boolean;
+  disableMusicPreviews?: boolean;
 }
 
 type FilterCategory = 'all' | 'tracks' | 'albums' | 'vinyl' | 'digital' | 'artists';
@@ -61,6 +63,8 @@ export const HybridSearchModal: React.FC<Props> = ({
   onImportSuccess,
   initialQuery,
   initialTargetNodeId,
+  lockFloatingElements = false,
+  disableMusicPreviews = false,
 }) => {
   // Provider fixed to unified hybrid search
   const [provider, setProvider] = useState<SearchProvider>('hybrid');
@@ -115,7 +119,44 @@ export const HybridSearchModal: React.FC<Props> = ({
   const [addedArtists, setAddedArtists] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
 
+  // Docked right sidebar width, pinning & resizing state (copied & retrofitted from library sidebar)
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('fmsort_music_search_sidebar_width');
+      if (saved) {
+        const val = parseInt(saved, 10);
+        if (!isNaN(val) && val >= 300) {
+          const maxAllowed = typeof window !== 'undefined' ? window.innerWidth - 380 : 800;
+          return Math.min(val, maxAllowed);
+        }
+      }
+    } catch {}
+    return 440;
+  });
+
+  const [isInteracting, setIsInteracting] = useState(false);
+  const [isClosing, setIsClosing] = useState(false);
+  const [isSlideInActive, setIsSlideInActive] = useState(true);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setIsSlideInActive(false);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const handleClose = useCallback(() => {
+    if (isClosing) return;
+    setIsClosing(true);
+    setTimeout(() => {
+      setIsClosing(false);
+      onClose();
+    }, 220);
+  }, [isClosing, onClose]);
+
   // Refs
+  const sidebarRef = useRef<HTMLElement>(null);
+  const isResizingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const resultsContainerRef = useRef<HTMLDivElement>(null);
@@ -124,6 +165,93 @@ export const HybridSearchModal: React.FC<Props> = ({
   const destInputRef = useRef<HTMLInputElement>(null);
   const debounceTimer = useRef<NodeJS.Timeout | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Save sidebar configuration to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem('fmsort_music_search_sidebar_width', String(sidebarWidth));
+      localStorage.removeItem('fmsort_music_search_pinned');
+    } catch {}
+  }, [sidebarWidth]);
+
+  // Clamped width adjustments on window resize
+  useEffect(() => {
+    const handleWindowResize = () => {
+      const maxAllowed = Math.max(300, Math.min(800, window.innerWidth - 380));
+      setSidebarWidth(prev => (prev > maxAllowed ? Math.round(maxAllowed) : prev));
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, []);
+
+  // Outside click handler to close card popup
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleOutsideClick = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (sidebarRef.current && sidebarRef.current.contains(target)) return;
+      if (destDropdownRef.current && destDropdownRef.current.contains(target)) return;
+      const el = target as HTMLElement;
+      if (
+        el?.closest?.('.add-music-trigger') ||
+        el?.closest?.('.header-add-music-container') ||
+        el?.closest?.('.header-add-music-btn') ||
+        el?.closest?.('.add-music-option') ||
+        el?.closest?.('[data-search-trigger]') ||
+        el?.closest?.('.docked-library-sidebar')
+      ) return;
+      handleClose();
+    };
+
+    const timer = setTimeout(() => {
+      document.addEventListener('mousedown', handleOutsideClick);
+    }, 100);
+
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('mousedown', handleOutsideClick);
+    };
+  }, [isOpen, handleClose]);
+
+  // Left border resize handle (horizontal dragging changes width, retrofitted from docked library sidebar)
+  const handleSidebarResizeStart = (e: React.MouseEvent) => {
+    if (lockFloatingElements || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    let latestW = startW;
+    isResizingRef.current = true;
+    setIsInteracting(true);
+    setDestDropdownOpen(false);
+
+    const handleMouseMove = (moveEv: MouseEvent) => {
+      moveEv.preventDefault();
+      // Moving mouse left (smaller clientX) increases right sidebar width
+      const deltaX = startX - moveEv.clientX;
+      const maxSidebarW = Math.max(300, Math.min(800, window.innerWidth - 380));
+      const newW = Math.max(300, Math.min(maxSidebarW, startW + deltaX));
+      latestW = newW;
+      setSidebarWidth(Math.round(newW));
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      try {
+        localStorage.setItem('fmsort_music_search_sidebar_width', String(Math.round(latestW)));
+      } catch {}
+      setTimeout(() => {
+        isResizingRef.current = false;
+        setIsInteracting(false);
+      }, 50);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
 
   const allContainers = useMemo(() => {
     try {
@@ -155,20 +283,22 @@ export const HybridSearchModal: React.FC<Props> = ({
     const rect = destButtonRef.current.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
-    const menuWidth = Math.min(340, window.innerWidth - 32);
+    const menuWidth = Math.min(320, window.innerWidth - 32);
     const right = Math.max(12, window.innerWidth - rect.right);
 
-    // If space below is at least 240px or greater than space above, open downwards; otherwise open upwards
-    const openDownwards = spaceBelow >= 240 || spaceBelow >= spaceAbove;
+    // If space below is at least 240px, open downwards; otherwise open upwards (e.g. from footer)
+    const openDownwards = spaceBelow >= 240;
     if (openDownwards) {
       setDestCoords({
         top: Math.round(rect.bottom + 6),
+        bottom: undefined,
         right: Math.round(right),
         maxHeight: Math.min(320, Math.max(160, spaceBelow - 16)),
         width: menuWidth,
       });
     } else {
       setDestCoords({
+        top: undefined,
         bottom: Math.round(window.innerHeight - rect.top + 6),
         right: Math.round(right),
         maxHeight: Math.min(320, Math.max(160, spaceAbove - 16)),
@@ -179,7 +309,7 @@ export const HybridSearchModal: React.FC<Props> = ({
 
   // Filtered destination containers matching type-to-search query
   const filteredDestContainers = useMemo(() => {
-    const list: { id: string; name: string; pathString: string; type: string }[] = [
+    const list: { id: string; name: string; pathString: string; type: string; category?: string }[] = [
       { id: 'uncategorized', name: '[Root] Uncategorized', pathString: 'Root', type: 'Folder' },
       ...allContainers.map(c => {
         const path = findNodePath(allTreeNodes, c.id);
@@ -189,6 +319,7 @@ export const HybridSearchModal: React.FC<Props> = ({
           name: c.name,
           pathString,
           type: c.type || 'Folder',
+          category: c.category,
         };
       }),
     ];
@@ -197,7 +328,8 @@ export const HybridSearchModal: React.FC<Props> = ({
     return list.filter(item =>
       item.name.toLowerCase().includes(q) ||
       item.pathString.toLowerCase().includes(q) ||
-      item.type.toLowerCase().includes(q)
+      item.type.toLowerCase().includes(q) ||
+      (item.category && item.category.toLowerCase().includes(q))
     );
   }, [destSearchText, allContainers, allTreeNodes]);
 
@@ -247,6 +379,7 @@ export const HybridSearchModal: React.FC<Props> = ({
   // Modal open reset
   useEffect(() => {
     if (isOpen) {
+      setIsClosing(false);
       const defaultTarget = initialTargetNodeId || currentNode?.id || allTreeNodes?.[0]?.id || allContainers[0]?.id || 'uncategorized';
       setTargetNodeId(defaultTarget);
       setDestDropdownOpen(false);
@@ -277,7 +410,7 @@ export const HybridSearchModal: React.FC<Props> = ({
             }
           }
         } catch {}
-      }, 80);
+      }, 230);
       return () => clearTimeout(timer);
     } else {
       if (audioRef.current) {
@@ -451,62 +584,32 @@ export const HybridSearchModal: React.FC<Props> = ({
     return parts.length > 0 ? parts.join(' · ') : 'Standard Edition';
   }, []);
 
-  // Format badges without platform branding (Format tags only)
+  // Format badges without platform branding (Neutral generic format tags)
   const getFormatBadge = (formatName: string) => {
     const fmt = (formatName || '').toLowerCase();
+    let text = 'DIGITAL';
     if (fmt.includes('vinyl') || fmt.includes('lp') || fmt.includes('12"') || fmt.includes('7"')) {
-      return (
-        <span
-          key="fmt-vinyl"
-          style={{
-            fontSize: 9,
-            padding: '1px 5px',
-            borderRadius: 3,
-            background: '#422006',
-            color: '#fde68a',
-            border: '1px solid #78350f',
-            fontWeight: 600,
-            letterSpacing: '0.04em',
-          }}
-        >
-          VINYL
-        </span>
-      );
-    }
-    if (fmt.includes('cd')) {
-      return (
-        <span
-          key="fmt-cd"
-          style={{
-            fontSize: 9,
-            padding: '1px 5px',
-            borderRadius: 3,
-            background: '#1e293b',
-            color: '#cbd5e1',
-            border: '1px solid #334155',
-            fontWeight: 600,
-            letterSpacing: '0.04em',
-          }}
-        >
-          CD
-        </span>
-      );
+      text = 'VINYL';
+    } else if (fmt.includes('cd')) {
+      text = 'CD';
+    } else if (fmt.includes('cassette')) {
+      text = 'TAPE';
     }
     return (
       <span
-        key="fmt-digital"
+        key={`fmt-${text.toLowerCase()}`}
         style={{
           fontSize: 9,
           padding: '1px 5px',
           borderRadius: 3,
-          background: '#1e1b4b',
-          color: '#c7d2fe',
-          border: '1px solid #3730a3',
+          background: 'rgba(255, 255, 255, 0.06)',
+          color: '#a1a1aa',
+          border: '1px solid rgba(255, 255, 255, 0.1)',
           fontWeight: 600,
           letterSpacing: '0.04em',
         }}
       >
-        DIGITAL
+        {text}
       </span>
     );
   };
@@ -539,6 +642,7 @@ export const HybridSearchModal: React.FC<Props> = ({
   };
 
   const togglePlayPreview = (track: UnifiedTrackSummary) => {
+    if (disableMusicPreviews) return;
     if (playingTrackId === track.id) {
       if (audioRef.current) {
         audioRef.current.pause();
@@ -691,7 +795,7 @@ export const HybridSearchModal: React.FC<Props> = ({
 
     if (e.key === 'Escape') {
       e.preventDefault();
-      onClose();
+      handleClose();
       return;
     }
 
@@ -726,112 +830,94 @@ export const HybridSearchModal: React.FC<Props> = ({
 
   return (
     <>
-      {/* Background Overlay */}
-      <div className="ov on" onClick={onClose} style={{ backdropFilter: 'blur(6px)' }} />
-
-      {/* Floating CMD+K Style Dialog */}
-      <div
-        className="dlg on music-command-palette"
-        role="dialog"
-        aria-label="Music Search Command Palette"
+      {/* Slide-in Right Sidebar Docked in App-Shell */}
+      <aside
+        ref={sidebarRef}
+        className={`music-search-sidebar studio-glass-panel ${isClosing ? 'slide-out' : isSlideInActive ? 'slide-in' : ''} ${isInteracting ? 'is-interacting' : ''}`}
+        role="region"
+        aria-label="Music Search Sidebar"
+        style={{
+          width: `${sidebarWidth}px`,
+          '--sidebar-w': `${sidebarWidth}px`,
+        } as React.CSSProperties}
         onKeyDown={handleKeyDown}
       >
-        <ErrorBoundary componentName="Music Command Palette">
-          {/* ============================================================ */}
-          {/* TOP SEARCH BAR (SPOTLIGHT / CMD+K STYLE)                     */}
-          {/* ============================================================ */}
-          <div
-            style={{
-              padding: '12px 16px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 12,
-              background: '#111115',
-              borderBottom: (hasSearched || error || discogsProgressiveLoading || isEditingToken) ? '1px solid #22222a' : 'none',
-            }}
-          >
-            <Search size={18} style={{ color: '#818cf8', flexShrink: 0 }} />
-
-            <input
-              ref={inputRef}
-              type="text"
-              className="music-cmd-search-input"
-              placeholder="Search tracks, albums, artists, barcodes, cat numbers, ISRCs, Discogs codes (e.g. a23524)..."
-              value={query}
-              onChange={e => {
-                setQuery(e.target.value);
-                setSelectedIndex(0);
-              }}
-              autoComplete="off"
-              autoFocus
-            />
-
-            {loading && <Loader2 size={16} className="spin" style={{ color: '#818cf8', flexShrink: 0 }} />}
-
-            {query && (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery('');
-                  setSelectedIndex(0);
-                  inputRef.current?.focus();
-                }}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: 'var(--mu)',
-                  cursor: 'pointer',
-                  padding: 3,
-                  display: 'flex',
-                  alignItems: 'center',
-                }}
-                title="Clear query"
-              >
-                <X size={15} />
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="music-cmd-kbd"
-              onClick={onClose}
-              title="Close modal (Esc)"
-              style={{ cursor: 'pointer' }}
-            >
-              ESC
-            </button>
-          </div>
-
-          {/* ============================================================ */}
-          {/* SUB-BAR: FILTER CHIPS (ONLY SHOWN AFTER SEARCHING)           */}
-          {/* ============================================================ */}
-          {hasSearched && (
-            <div
-              style={{
-                padding: '8px 16px',
-                background: '#0d0d11',
-                borderBottom: '1px solid #1c1c22',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                flexWrap: 'wrap',
-              }}
-            >
-              <button
-                type="button"
-                className={`search-filter-pill ${activeFilter === 'all' ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveFilter('all');
-                  setSelectedIndex(0);
-                }}
-              >
-                <span>All</span>
-                {(trackResults.length > 0 || albumResults.length > 0 || artistResults.length > 0) && (
-                  <span className="search-filter-count">{trackResults.length + albumResults.length + artistResults.length}</span>
+        <div
+          className="music-search-sidebar-inner"
+          style={{
+            width: `${sidebarWidth}px`,
+            '--sidebar-w': `${sidebarWidth}px`,
+          } as React.CSSProperties}
+        >
+          <ErrorBoundary componentName="Music Search Sidebar">
+          <div className="music-search-expanded-panel">
+            {/* Header with Search Pill and Close */}
+            <div className="drawer-menu-header-row search-sidebar-header-row">
+              {/* Embedded Search Input Pill */}
+              <div className="search-sidebar-input-pill" onMouseDown={e => e.stopPropagation()}>
+                <Search size={13} style={{ color: '#a1a1aa', flexShrink: 0 }} />
+                <input
+                  ref={inputRef}
+                  type="text"
+                  className="search-sidebar-input"
+                  placeholder="Search tracks, albums, artists, ISRCs..."
+                  value={query}
+                  onChange={e => {
+                    setQuery(e.target.value);
+                    setSelectedIndex(0);
+                  }}
+                  autoComplete="off"
+                  autoFocus
+                />
+                {loading && <Loader2 size={13} className="spin" style={{ color: '#a1a1aa', flexShrink: 0 }} />}
+                {query && (
+                  <button
+                    type="button"
+                    className="search-sidebar-clear-btn"
+                    onClick={() => {
+                      setQuery('');
+                      setSelectedIndex(0);
+                      inputRef.current?.focus();
+                    }}
+                    title="Clear search"
+                  >
+                    <X size={12} />
+                  </button>
                 )}
-              </button>
+              </div>
 
-              {trackResults.length > 0 && (
+              {/* Close Button */}
+              <button
+                type="button"
+                className="search-sidebar-close-btn"
+                tabIndex={0}
+                onClick={handleClose}
+                onMouseDown={e => e.stopPropagation()}
+                title="Close (Esc)"
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Sub-bar: Category Filter Chips */}
+            <div className="search-sidebar-subbar">
+              {/* Category Filter Chips */}
+              <div className="search-sidebar-filters">
+                <button
+                  type="button"
+                  className={`search-filter-pill ${activeFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => {
+                    setActiveFilter('all');
+                    setSelectedIndex(0);
+                  }}
+                >
+                  <span>All</span>
+                  {hasSearched && (trackResults.length > 0 || albumResults.length > 0 || artistResults.length > 0) && (
+                    <span className="search-filter-count">{trackResults.length + albumResults.length + artistResults.length}</span>
+                  )}
+                </button>
+
                 <button
                   type="button"
                   className={`search-filter-pill ${activeFilter === 'tracks' ? 'active' : ''}`}
@@ -840,13 +926,13 @@ export const HybridSearchModal: React.FC<Props> = ({
                     setSelectedIndex(0);
                   }}
                 >
-                  <Music size={11} />
+                  <Music size={10} />
                   <span>Tracks</span>
-                  <span className="search-filter-count">{trackResults.length}</span>
+                  {hasSearched && trackResults.length > 0 && (
+                    <span className="search-filter-count">{trackResults.length}</span>
+                  )}
                 </button>
-              )}
 
-              {albumResults.length > 0 && (
                 <button
                   type="button"
                   className={`search-filter-pill ${activeFilter === 'albums' ? 'active' : ''}`}
@@ -855,41 +941,13 @@ export const HybridSearchModal: React.FC<Props> = ({
                     setSelectedIndex(0);
                   }}
                 >
-                  <Disc size={11} />
+                  <Disc size={10} />
                   <span>Albums</span>
-                  <span className="search-filter-count">{albumResults.length}</span>
+                  {hasSearched && albumResults.length > 0 && (
+                    <span className="search-filter-count">{albumResults.length}</span>
+                  )}
                 </button>
-              )}
 
-              {vinylCount > 0 && (
-                <button
-                  type="button"
-                  className={`search-filter-pill ${activeFilter === 'vinyl' ? 'active' : ''}`}
-                  onClick={() => {
-                    setActiveFilter('vinyl');
-                    setSelectedIndex(0);
-                  }}
-                >
-                  <span>Vinyl &amp; Physical</span>
-                  <span className="search-filter-count">{vinylCount}</span>
-                </button>
-              )}
-
-              {digitalCount > 0 && (
-                <button
-                  type="button"
-                  className={`search-filter-pill ${activeFilter === 'digital' ? 'active' : ''}`}
-                  onClick={() => {
-                    setActiveFilter('digital');
-                    setSelectedIndex(0);
-                  }}
-                >
-                  <span>Digital</span>
-                  <span className="search-filter-count">{digitalCount}</span>
-                </button>
-              )}
-
-              {artistResults.length > 0 && (
                 <button
                   type="button"
                   className={`search-filter-pill ${activeFilter === 'artists' ? 'active' : ''}`}
@@ -898,17 +956,45 @@ export const HybridSearchModal: React.FC<Props> = ({
                     setSelectedIndex(0);
                   }}
                 >
-                  <User size={11} />
+                  <User size={10} />
                   <span>Artists</span>
-                  <span className="search-filter-count">{artistResults.length}</span>
+                  {hasSearched && artistResults.length > 0 && (
+                    <span className="search-filter-count">{artistResults.length}</span>
+                  )}
                 </button>
-              )}
+
+                {vinylCount > 0 && (
+                  <button
+                    type="button"
+                    className={`search-filter-pill ${activeFilter === 'vinyl' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveFilter('vinyl');
+                    }}
+                  >
+                    <span>Vinyl</span>
+                    <span className="search-filter-count">{vinylCount}</span>
+                  </button>
+                )}
+
+                {digitalCount > 0 && (
+                  <button
+                    type="button"
+                    className={`search-filter-pill ${activeFilter === 'digital' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveFilter('digital');
+                      setSelectedIndex(0);
+                    }}
+                  >
+                    <span>Digital</span>
+                    <span className="search-filter-count">{digitalCount}</span>
+                  </button>
+                )}
+              </div>
             </div>
-          )}
 
           {/* Discogs Token Configuration Header if unconfigured and user opens settings */}
           {!hasDiscogsToken && isEditingToken && (
-            <div style={{ padding: '10px 16px', background: '#141419', borderBottom: '1px solid #24242e' }}>
+            <div className="search-sidebar-token-banner">
               <form onSubmit={handleSaveToken} style={{ display: 'flex', gap: 8 }}>
                 <input
                   type="password"
@@ -928,14 +1014,14 @@ export const HybridSearchModal: React.FC<Props> = ({
           )}
 
           {error && (
-            <div style={{ color: '#f87171', padding: '8px 16px', fontSize: 12, background: 'rgba(239, 68, 68, 0.1)', borderBottom: '1px solid rgba(239, 68, 68, 0.2)' }}>
+            <div className="search-sidebar-error-banner">
               {error}
             </div>
           )}
 
           {/* Progressive Discogs Loading Banner */}
           {discogsProgressiveLoading && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 16px', background: 'rgba(99, 102, 241, 0.08)', borderBottom: '1px solid rgba(99, 102, 241, 0.2)', fontSize: 11, color: '#a5b4fc' }}>
+            <div className="search-sidebar-loading-banner">
               <Loader2 size={12} className="spin" />
               <span>Cataloging vinyl pressings and physical variants...</span>
             </div>
@@ -950,28 +1036,34 @@ export const HybridSearchModal: React.FC<Props> = ({
           />
 
           {/* ============================================================ */}
-          {/* RESULTS LIST AREA (ONLY SHOWN AFTER SEARCHING)               */}
+          {/* RESULTS LIST AREA WITH CUSTOM SCROLLBAR                      */}
           {/* ============================================================ */}
-          {hasSearched && (
-            <div
-              ref={resultsContainerRef}
-              style={{
-                flex: 1,
-                overflowY: 'auto',
-                padding: '12px 16px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 14,
-                minHeight: 180,
-                maxHeight: '62vh',
-              }}
-            >
-              {/* Empty State when no results found */}
-              {!loading && visibleTracks.length === 0 && filteredAlbums.length === 0 && visibleArtists.length === 0 && (
-                <div style={{ textAlign: 'center', color: 'var(--mu)', padding: '36px 16px', fontSize: 13 }}>
-                  No results found matching &ldquo;{query}&rdquo;.
+          <div
+            ref={resultsContainerRef}
+            className="search-sidebar-body custom-fmsort-scrollbar"
+          >
+            {/* If user hasn't typed a query yet: prompt */}
+            {!hasSearched ? (
+              <div className="search-sidebar-empty-prompt">
+                <div className="search-sidebar-empty-icon">
+                  <Sparkles size={20} style={{ color: '#a1a1aa' }} />
                 </div>
-              )}
+                <div className="search-sidebar-empty-title">Music Discovery &amp; Search</div>
+                <p className="search-sidebar-empty-desc">
+                  Search millions of releases, vinyl pressings, and digital tracks across Discogs, Deezer, and MusicBrainz.
+                </p>
+                <div className="search-sidebar-empty-hints">
+                  Type an artist, album, track name, catalogue #, or Discogs ID
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Empty State when no results found */}
+                {!loading && visibleTracks.length === 0 && filteredAlbums.length === 0 && visibleArtists.length === 0 && (
+                  <div className="search-sidebar-empty-state">
+                    No results found matching &ldquo;{query}&rdquo;.
+                  </div>
+                )}
 
               {/* ============================================================ */}
               {/* SECTION 1: TRACKS                                            */}
@@ -991,7 +1083,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                       gap: 6,
                     }}
                   >
-                    <Music size={12} style={{ color: '#818cf8' }} />
+                    <Music size={12} style={{ color: '#a1a1aa' }} />
                     <span>Tracks ({visibleTracks.length})</span>
                   </div>
 
@@ -1006,16 +1098,31 @@ export const HybridSearchModal: React.FC<Props> = ({
                         <div
                           key={`track-${track.id}`}
                           className={`music-cmd-item ${isSelected ? 'selected' : ''}`}
+                          draggable={true}
+                          onDragStart={e => {
+                            const payload = {
+                              trackId: track.id,
+                              title: track.title,
+                              artist: track.artist,
+                              album: track.album,
+                              duration: track.duration,
+                              coverUrl: track.cover,
+                              isrc: track.isrc,
+                            };
+                            e.dataTransfer.setData('text/fmsort-search-track', JSON.stringify(payload));
+                            e.dataTransfer.setData('text/plain', `${track.artist} - ${track.title}`);
+                            e.dataTransfer.effectAllowed = 'copy';
+                          }}
                           onClick={() => setSelectedIndex(trackIdx)}
                         >
                           {/* Cover Art with Play Button */}
                           <div
-                            style={{ position: 'relative', width: 40, height: 40, flexShrink: 0, cursor: track.preview ? 'pointer' : 'default' }}
+                            style={{ position: 'relative', width: 40, height: 40, flexShrink: 0, cursor: (!disableMusicPreviews && track.preview) ? 'pointer' : 'default' }}
                             onClick={e => {
                               e.stopPropagation();
-                              if (track.preview) togglePlayPreview(track);
+                              if (!disableMusicPreviews && track.preview) togglePlayPreview(track);
                             }}
-                            title={track.preview ? (isPlaying ? 'Pause preview' : 'Play 30s preview') : 'No preview'}
+                            title={!disableMusicPreviews && track.preview ? (isPlaying ? 'Pause preview' : 'Play 30s preview') : ''}
                           >
                             <CoverArt
                               src={track.cover}
@@ -1025,7 +1132,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                               seed={track.title || track.artist}
                               rounded={4}
                             />
-                            {track.preview && (
+                            {!disableMusicPreviews && track.preview && (
                               <div
                                 style={{
                                   position: 'absolute',
@@ -1038,7 +1145,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                                 }}
                               >
                                 {isPlaying ? (
-                                  <Pause size={16} style={{ color: '#818cf8', fill: '#818cf8' }} />
+                                  <Pause size={16} style={{ color: '#ffffff', fill: '#ffffff' }} />
                                 ) : (
                                   <Play size={14} style={{ color: '#ffffff', fill: '#ffffff', marginLeft: 2 }} />
                                 )}
@@ -1048,70 +1155,66 @@ export const HybridSearchModal: React.FC<Props> = ({
 
                           {/* Track Info */}
                           <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              <strong style={{ fontSize: 13, color: isPlaying ? '#a5b4fc' : 'var(--fg)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '65%' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                              <strong
+                                style={{
+                                  fontSize: 13,
+                                  color: 'var(--fg)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  minWidth: 0,
+                                  flex: '0 1 auto',
+                                }}
+                                title={track.title}
+                              >
                                 {track.title}
                               </strong>
                               {track.duration > 0 && (
-                                <span style={{ fontSize: 11, color: 'var(--mu)', fontFamily: 'var(--font-mono, monospace)' }}>
+                                <span style={{ fontSize: 11, color: 'var(--mu)', fontFamily: 'var(--font-mono, monospace)', flexShrink: 0 }}>
                                   {fmtDuration(track.duration)}
                                 </span>
                               )}
-                              {track.isrc && (
-                                <span
-                                  style={{
-                                    fontSize: 9,
-                                    padding: '1px 5px',
-                                    borderRadius: 3,
-                                    background: '#14532d',
-                                    color: '#86efac',
-                                    fontWeight: 600,
-                                  }}
-                                  title={`ISRC: ${track.isrc}`}
-                                >
-                                  ISRC
-                                </span>
-                              )}
-                              {getFormatBadge('Digital')}
+                              <span style={{ flexShrink: 0 }}>{getFormatBadge('Digital')}</span>
                             </div>
 
-                            <div style={{ fontSize: 11, color: 'var(--mu)', display: 'flex', alignItems: 'center', gap: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              <span style={{ color: '#d4d4d8', cursor: 'pointer' }} onClick={() => setQuery(track.artist)} title="Search artist">
+                            <div style={{ fontSize: 11, color: 'var(--mu)', display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, overflow: 'hidden' }}>
+                              <span
+                                style={{
+                                  color: '#d4d4d8',
+                                  cursor: 'pointer',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  maxWidth: '60%',
+                                  flexShrink: 0,
+                                }}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setQuery(track.artist);
+                                }}
+                                title={`Search artist "${track.artist}"`}
+                              >
                                 {track.artist}
                               </span>
-                              <span>·</span>
-                              <span>{track.album || 'Single'}</span>
+                              <span style={{ flexShrink: 0 }}>·</span>
+                              <span
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  minWidth: 0,
+                                  flex: 1,
+                                }}
+                                title={track.album || 'Single'}
+                              >
+                                {track.album || 'Single'}
+                              </span>
                             </div>
                           </div>
 
                           {/* Actions */}
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                            {track.preview && (
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  togglePlayPreview(track);
-                                }}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 4,
-                                  fontSize: 11,
-                                  padding: '3px 8px',
-                                  background: isPlaying ? '#312e81' : 'transparent',
-                                  border: isPlaying ? '1px solid #6366f1' : '1px solid #272730',
-                                  color: isPlaying ? '#e0e7ff' : 'var(--fg)',
-                                  borderRadius: 4,
-                                  cursor: 'pointer',
-                                }}
-                                title={isPlaying ? 'Pause audio preview' : 'Listen to 30-second audio preview'}
-                              >
-                                {isPlaying ? <Pause size={11} /> : <Play size={11} />}
-                                <span>{isPlaying ? 'Playing' : 'Preview'}</span>
-                              </button>
-                            )}
-
                             <button
                               type="button"
                               className={isAdded ? '' : 'p'}
@@ -1120,13 +1223,21 @@ export const HybridSearchModal: React.FC<Props> = ({
                                 e.stopPropagation();
                                 handleAddTrack(track);
                               }}
-                              style={{ fontSize: 11, padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                              style={{
+                                fontSize: 11,
+                                padding: '3px 8px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                whiteSpace: 'nowrap',
+                                flexShrink: 0,
+                              }}
                               title={`Add "${track.title}" to ${targetNodeName}`}
                             >
                               {isAdded ? (
                                 <>
-                                  <Check size={12} style={{ color: '#4ade80' }} />
-                                  <span style={{ color: '#4ade80' }}>Added</span>
+                                  <Check size={12} style={{ color: '#d4d4d8' }} />
+                                  <span style={{ color: '#d4d4d8' }}>Added</span>
                                 </>
                               ) : isImporting ? (
                                 <>
@@ -1136,11 +1247,11 @@ export const HybridSearchModal: React.FC<Props> = ({
                               ) : (
                                 <>
                                   <Plus size={12} />
-                                  <span>Add Track</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
+                                  <span>Add</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
                       </div>
                     );
                   })}
@@ -1166,7 +1277,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                     gap: 6,
                   }}
                 >
-                  <Disc size={12} style={{ color: '#818cf8' }} />
+                  <Disc size={12} style={{ color: '#a1a1aa' }} />
                   <span>Albums ({filteredAlbums.length})</span>
                 </div>
 
@@ -1191,7 +1302,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                         }];
 
                     const selectedIdx = Math.min(Math.max(0, selectedVersions[albumId] ?? 0), versions.length - 1);
-                    const activeVersion: ReleaseVersion = versions[selectedIdx] || versions[0];
+                    const activeVersion: ReleaseVersion = (versions[selectedIdx] || versions[0])!;
                     const importKey = `release-${activeVersion.source}-${activeVersion.id}`;
                     const isImporting = importingKey === importKey;
                     const isSelected = selectableItems[selectedIndex]?.type === 'album' && selectableItems[selectedIndex]?.id === album.id;
@@ -1201,132 +1312,208 @@ export const HybridSearchModal: React.FC<Props> = ({
                       <div key={albumId} style={{ display: 'flex', flexDirection: 'column' }}>
                         <div
                           className={`music-cmd-item ${isSelected ? 'selected' : ''}`}
+                          draggable={true}
+                          onDragStart={e => {
+                            const payload = {
+                              source: activeVersion.source,
+                              id: activeVersion.id,
+                              title: activeVersion.title || album.title,
+                              artist: activeVersion.artist || album.artist,
+                              year: activeVersion.year,
+                              format: activeVersion.format || album.primaryFormat,
+                              catalog_no: activeVersion.catalog_no,
+                              barcode: activeVersion.barcode,
+                              country: activeVersion.country,
+                              label: activeVersion.label,
+                              thumb: activeVersion.thumb || album.thumb,
+                            };
+                            e.dataTransfer.setData('text/fmsort-search-album', JSON.stringify(payload));
+                            e.dataTransfer.setData('text/plain', `${album.artist} - ${album.title}`);
+                            e.dataTransfer.effectAllowed = 'copy';
+                          }}
                           style={{
                             background: isExpanded ? '#15151c' : '#111115',
                             border: isExpanded ? '1px solid #2e2e38' : '1px solid #202028',
                             borderRadius: isExpanded ? '6px 6px 0 0' : 6,
-                            padding: '10px 12px',
+                            padding: '8px 10px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
                           }}
                           onClick={() => setSelectedIndex(visibleTracks.length + albumIdx)}
                         >
-                          {/* Album Artwork */}
-                          <CoverArt
-                            src={activeVersion.thumb || album.thumb}
-                            alt={album.title || 'Album'}
-                            size={48}
-                            type="album"
-                            seed={album.title || album.artist || 'Album'}
-                            rounded={6}
-                          />
+                          {/* Top Section: Artwork, Title/Artist Info, Compact Actions */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, width: '100%' }}>
+                            {/* Album Artwork */}
+                            <CoverArt
+                              src={activeVersion.thumb || album.thumb}
+                              alt={album.title || 'Album'}
+                              size={44}
+                              type="album"
+                              seed={album.title || album.artist || 'Album'}
+                              rounded={6}
+                            />
 
-                          {/* Info & Versions Dropdown */}
-                          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              <strong style={{ fontSize: 13, color: 'var(--fg)' }}>{album.title || 'Untitled'}</strong>
-                              <span style={{ color: 'var(--mu)', fontSize: 12 }}>by</span>
-                              <span style={{ color: '#e4e4e7', fontSize: 12 }}>{album.artist || 'Unknown'}</span>
-                              <div style={{ display: 'inline-flex', gap: 4, marginLeft: 'auto' }}>
-                                {getFormatBadge(activeVersion.format || album.primaryFormat)}
+                            {/* Info Column */}
+                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                <strong
+                                  style={{
+                                    fontSize: 13,
+                                    color: 'var(--fg)',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    minWidth: 0,
+                                    flex: 1,
+                                  }}
+                                  title={album.title || 'Untitled'}
+                                >
+                                  {album.title || 'Untitled'}
+                                </strong>
+                                <span style={{ flexShrink: 0 }}>
+                                  {getFormatBadge(activeVersion.format || album.primaryFormat)}
+                                </span>
+                              </div>
+
+                              <div
+                                style={{
+                                  fontSize: 11,
+                                  color: 'var(--mu)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  minWidth: 0,
+                                }}
+                                title={`by ${album.artist || 'Unknown'}`}
+                              >
+                                <span style={{ color: '#d4d4d8' }}>{album.artist || 'Unknown'}</span>
+                                {Boolean(activeVersion.year && activeVersion.year > 0) && (
+                                  <span> · {activeVersion.year}</span>
+                                )}
                               </div>
                             </div>
 
-                            {/* Version Selector (Format & Year, NO platform branding) */}
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              {versions.length > 1 ? (
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                  <Layers size={11} style={{ color: 'var(--mu)' }} />
-                                  <select
-                                    value={selectedIdx}
-                                    onChange={e => {
-                                      const idx = Number(e.target.value);
-                                      setSelectedVersions(prev => ({ ...prev, [albumId]: idx }));
-                                    }}
-                                    style={{
-                                      fontSize: 11,
-                                      padding: '2px 6px',
-                                      background: '#181820',
-                                      border: '1px solid #2b2b36',
-                                      borderRadius: 4,
-                                      color: 'var(--fg)',
-                                      maxWidth: 260,
-                                    }}
-                                    onClick={e => e.stopPropagation()}
-                                  >
-                                    {versions.map((ver, idx) => (
-                                      <option key={`${ver.source}-${ver.id}-${idx}`} value={idx}>
-                                        {formatVersionLabel(ver)}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-                              ) : (
-                                <span style={{ fontSize: 11, color: 'var(--mu)' }}>
-                                  {formatVersionLabel(activeVersion)}
-                                </span>
-                              )}
+                            {/* Action Buttons */}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  toggleAlbumTracks(albumId, activeVersion);
+                                }}
+                                style={{
+                                  fontSize: 11,
+                                  padding: '3px 7px',
+                                  background: isExpanded ? '#272730' : 'transparent',
+                                  border: '1px solid #272730',
+                                  borderRadius: 4,
+                                  color: isExpanded ? '#ffffff' : 'var(--mu)',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3,
+                                  whiteSpace: 'nowrap',
+                                  flexShrink: 0,
+                                }}
+                                title="Inspect tracks in this album"
+                              >
+                                <Music size={11} />
+                                <span>{isExpanded ? 'Hide' : 'Tracks'}</span>
+                                {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                              </button>
 
-                              {/* Metadata chips */}
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#71717a' }}>
-                                {Boolean(activeVersion.year && activeVersion.year > 0) && (
-                                  <span>{activeVersion.year}</span>
+                              <button
+                                type="button"
+                                className="p"
+                                disabled={importingKey !== null}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  handleImportRelease(activeVersion);
+                                }}
+                                style={{
+                                  fontSize: 11,
+                                  padding: '3px 8px',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  whiteSpace: 'nowrap',
+                                  flexShrink: 0,
+                                }}
+                                title={`Import entire release into ${targetNodeName}`}
+                              >
+                                {isImporting ? (
+                                  <>
+                                    <Loader2 size={11} className="spin" />
+                                    <span>Importing...</span>
+                                  </>
+                                ) : (
+                                  <span>Import</span>
                                 )}
-                                {Boolean(activeVersion.label && activeVersion.label !== '—') && (
-                                  <span>· {activeVersion.label}</span>
-                                )}
-                                {Boolean(activeVersion.catalog_no && activeVersion.catalog_no !== '—') && (
-                                  <span>· #{activeVersion.catalog_no}</span>
-                                )}
-                              </div>
+                              </button>
                             </div>
                           </div>
 
-                          {/* Action Buttons */}
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                toggleAlbumTracks(albumId, activeVersion);
-                              }}
-                              style={{
-                                fontSize: 11,
-                                padding: '4px 8px',
-                                background: isExpanded ? '#272730' : 'transparent',
-                                border: '1px solid #272730',
-                                borderRadius: 4,
-                                color: isExpanded ? '#ffffff' : 'var(--mu)',
-                                cursor: 'pointer',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 4,
-                              }}
-                              title="Inspect tracks in this album"
-                            >
-                              <Music size={11} />
-                              <span>{isExpanded ? 'Hide' : 'Tracks'}</span>
-                              {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                            </button>
+                          {/* Bottom Section: Version Selector & Catalog / Label */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, width: '100%', fontSize: 11, color: '#71717a' }}>
+                            {versions.length > 1 ? (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 1, minWidth: 0 }}>
+                                <Layers size={11} style={{ color: 'var(--mu)', flexShrink: 0 }} />
+                                <select
+                                  value={selectedIdx}
+                                  onChange={e => {
+                                    const idx = Number(e.target.value);
+                                    setSelectedVersions(prev => ({ ...prev, [albumId]: idx }));
+                                  }}
+                                  style={{
+                                    fontSize: 11,
+                                    padding: '2px 6px',
+                                    background: '#181820',
+                                    border: '1px solid #2b2b36',
+                                    borderRadius: 4,
+                                    color: 'var(--fg)',
+                                    width: '100%',
+                                    minWidth: 0,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                  }}
+                                  onClick={e => e.stopPropagation()}
+                                >
+                                  {versions.map((ver, idx) => (
+                                    <option key={`${ver.source}-${ver.id}-${idx}`} value={idx}>
+                                      {formatVersionLabel(ver)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            ) : (
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  color: 'var(--mu)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  minWidth: 0,
+                                  flex: 1,
+                                }}
+                                title={formatVersionLabel(activeVersion)}
+                              >
+                                {formatVersionLabel(activeVersion)}
+                              </span>
+                            )}
 
-                            <button
-                              type="button"
-                              className="p"
-                              disabled={importingKey !== null}
-                              onClick={e => {
-                                e.stopPropagation();
-                                handleImportRelease(activeVersion);
-                              }}
-                              style={{ fontSize: 11, padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                              title={`Import entire release into ${targetNodeName}`}
-                            >
-                              {isImporting ? (
-                                <>
-                                  <Loader2 size={12} className="spin" />
-                                  <span>Importing...</span>
-                                </>
-                              ) : (
-                                <span>Import Album</span>
+                            {/* Metadata label & catalog # */}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {Boolean(activeVersion.label && activeVersion.label !== '—') && (
+                                <span style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={activeVersion.label}>
+                                  {activeVersion.label}
+                                </span>
                               )}
-                            </button>
+                              {Boolean(activeVersion.catalog_no && activeVersion.catalog_no !== '—') && (
+                                <span title={`Cat #${activeVersion.catalog_no}`}>#{activeVersion.catalog_no}</span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -1365,19 +1552,35 @@ export const HybridSearchModal: React.FC<Props> = ({
                                   return (
                                     <div
                                       key={`alb-t-${t.id}-${tIdx}`}
+                                      draggable={true}
+                                      onDragStart={e => {
+                                        const payload = {
+                                          trackId: t.id,
+                                          title: t.title,
+                                          artist: t.artist || album.artist,
+                                          album: t.album || album.title,
+                                          duration: t.duration,
+                                          coverUrl: t.cover || activeVersion.thumb || album.thumb,
+                                          isrc: t.isrc,
+                                        };
+                                        e.dataTransfer.setData('text/fmsort-search-track', JSON.stringify(payload));
+                                        e.dataTransfer.setData('text/plain', `${t.artist || album.artist} - ${t.title}`);
+                                        e.dataTransfer.effectAllowed = 'copy';
+                                      }}
                                       style={{
                                         display: 'flex',
                                         alignItems: 'center',
                                         gap: 8,
                                         padding: '4px 6px',
                                         borderRadius: 4,
-                                        background: isTrackPlaying ? 'rgba(99, 102, 241, 0.1)' : 'transparent',
+                                        background: isTrackPlaying ? 'rgba(255, 255, 255, 0.08)' : 'transparent',
+                                        cursor: 'grab',
                                       }}
                                     >
                                       <span style={{ fontSize: 11, color: 'var(--mu)', width: 20, textAlign: 'right', flexShrink: 0 }}>
                                         {tIdx + 1}.
                                       </span>
-                                      {t.preview && (
+                                      {!disableMusicPreviews && t.preview && (
                                         <button
                                           type="button"
                                           onClick={() => togglePlayPreview(t)}
@@ -1386,7 +1589,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                                             border: 'none',
                                             padding: 2,
                                             cursor: 'pointer',
-                                            color: isTrackPlaying ? '#818cf8' : 'var(--mu)',
+                                            color: isTrackPlaying ? '#ffffff' : 'var(--mu)',
                                             display: 'flex',
                                             alignItems: 'center',
                                           }}
@@ -1402,7 +1605,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                                           overflow: 'hidden',
                                           textOverflow: 'ellipsis',
                                           whiteSpace: 'nowrap',
-                                          color: isTrackPlaying ? '#a5b4fc' : 'var(--fg)',
+                                          color: isTrackPlaying ? '#ffffff' : 'var(--fg)',
                                           fontWeight: isTrackPlaying ? 600 : 400,
                                         }}
                                       >
@@ -1411,11 +1614,6 @@ export const HybridSearchModal: React.FC<Props> = ({
                                       {t.duration > 0 && (
                                         <span style={{ fontSize: 11, color: 'var(--mu)', fontFamily: 'var(--font-mono, monospace)', flexShrink: 0 }}>
                                           {fmtDuration(t.duration)}
-                                        </span>
-                                      )}
-                                      {t.isrc && (
-                                        <span style={{ fontSize: 9, padding: '1px 4px', borderRadius: 2, background: '#14532d', color: '#86efac', fontWeight: 600 }}>
-                                          ISRC
                                         </span>
                                       )}
                                       <button
@@ -1427,7 +1625,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                                         title={`Add "${t.title}" directly to ${targetNodeName}`}
                                       >
                                         {isTrackAdded ? (
-                                          <span style={{ color: '#4ade80' }}>Added ✓</span>
+                                          <span style={{ color: '#d4d4d8' }}>Added ✓</span>
                                         ) : isImportingThisTrack ? (
                                           'Adding...'
                                         ) : (
@@ -1466,7 +1664,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                     gap: 6,
                   }}
                 >
-                  <User size={12} style={{ color: '#818cf8' }} />
+                  <User size={12} style={{ color: '#a1a1aa' }} />
                   <span>Artists ({visibleArtists.length})</span>
                 </div>
 
@@ -1483,6 +1681,16 @@ export const HybridSearchModal: React.FC<Props> = ({
                       <div
                         key={key}
                         className={`music-cmd-item ${isSelected ? 'selected' : ''}`}
+                        draggable={true}
+                        onDragStart={e => {
+                          const payload = {
+                            name: artistName,
+                            thumb: artist.thumb,
+                          };
+                          e.dataTransfer.setData('text/fmsort-search-artist', JSON.stringify(payload));
+                          e.dataTransfer.setData('text/plain', artistName);
+                          e.dataTransfer.effectAllowed = 'copy';
+                        }}
                         onClick={() => setSelectedIndex(visibleTracks.length + filteredAlbums.length + artistIdx)}
                       >
                         <CoverArt
@@ -1494,10 +1702,23 @@ export const HybridSearchModal: React.FC<Props> = ({
                           rounded="full"
                         />
 
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <strong style={{ fontSize: 13, color: 'var(--fg)' }}>{artistName}</strong>
-                            <span className="ty">Artist</span>
+                        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <strong
+                              style={{
+                                fontSize: 13,
+                                color: 'var(--fg)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                              title={artistName}
+                            >
+                              {artistName}
+                            </strong>
+                            <span className="ty" style={{ flexShrink: 0 }}>Artist</span>
                             {artist.id && (
                               <span
                                 style={{
@@ -1508,6 +1729,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                                   color: '#a1a1aa',
                                   border: '1px solid #272733',
                                   fontFamily: 'var(--font-mono, monospace)',
+                                  flexShrink: 0,
                                 }}
                                 title={`Discogs Artist ID: ${artist.id}`}
                               >
@@ -1515,15 +1737,34 @@ export const HybridSearchModal: React.FC<Props> = ({
                               </span>
                             )}
                           </div>
-                          <small style={{ color: 'var(--mu)', fontSize: 11 }}>
+                          <small
+                            style={{
+                              color: 'var(--mu)',
+                              fontSize: 11,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              minWidth: 0,
+                            }}
+                          >
                             {artist.nb_album ? `${artist.nb_album} releases cataloged` : 'Musical Artist'}
                           </small>
                         </div>
 
-                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
                           <button
                             type="button"
-                            style={{ fontSize: 11, padding: '3px 8px', background: 'transparent', border: '1px solid #272730', borderRadius: 4, color: 'var(--fg)', cursor: 'pointer' }}
+                            style={{
+                              fontSize: 11,
+                              padding: '3px 7px',
+                              background: 'transparent',
+                              border: '1px solid #272730',
+                              borderRadius: 4,
+                              color: 'var(--fg)',
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                              flexShrink: 0,
+                            }}
                             title="Search releases specifically by this artist"
                             onClick={e => {
                               e.stopPropagation();
@@ -1531,7 +1772,7 @@ export const HybridSearchModal: React.FC<Props> = ({
                               setActiveFilter('albums');
                             }}
                           >
-                            View Releases
+                            Releases
                           </button>
                           <button
                             type="button"
@@ -1541,10 +1782,30 @@ export const HybridSearchModal: React.FC<Props> = ({
                               e.stopPropagation();
                               handleAddArtist(artist);
                             }}
-                            style={{ fontSize: 11, padding: '3px 10px' }}
+                            style={{
+                              fontSize: 11,
+                              padding: '3px 8px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              whiteSpace: 'nowrap',
+                              flexShrink: 0,
+                            }}
                             title={`Add artist container "${artistName}" to ${targetNodeName}`}
                           >
-                            {isAdded ? 'Added ✓' : isImporting ? 'Adding...' : '+ Add Artist'}
+                            {isAdded ? (
+                              <span style={{ color: '#d4d4d8' }}>Added</span>
+                            ) : isImporting ? (
+                              <>
+                                <Loader2 size={11} className="spin" />
+                                <span>Adding...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Plus size={11} />
+                                <span>+ Crate</span>
+                              </>
+                            )}
                           </button>
                         </div>
                       </div>
@@ -1553,82 +1814,60 @@ export const HybridSearchModal: React.FC<Props> = ({
                 </div>
               </div>
             )}
+              </>
+            )}
           </div>
-          )}
 
           {/* ============================================================ */}
-          {/* FOOTER BAR: KEYBOARD HINTS & CUSTOM DESTINATION DROPDOWN     */}
+          {/* FOOTER BAR: KEYBOARD HINTS & DESTINATION CRATE SELECTOR      */}
           {/* ============================================================ */}
-          <div
-            style={{
-              padding: '8px 16px',
-              background: '#09090c',
-              borderTop: (hasSearched || error || discogsProgressiveLoading || isEditingToken) ? '1px solid #1c1c22' : 'none',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: 11,
-              color: '#71717a',
-              flexWrap: 'wrap',
-              gap: 8,
-            }}
-          >
-            {/* Keyboard Shortcuts */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <span className="music-cmd-kbd">↑</span>
-                <span className="music-cmd-kbd">↓</span>
-                <span>navigate</span>
-              </span>
+            <div className="search-sidebar-footer">
+              <div className="search-sidebar-hints">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="music-cmd-kbd">↑↓</span>
+                  <span>navigate</span>
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="music-cmd-kbd">↵</span>
+                  <span>add</span>
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="music-cmd-kbd">esc</span>
+                  <span>close</span>
+                </span>
+              </div>
 
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <span className="music-cmd-kbd">↵</span>
-                <span>add to crate</span>
-              </span>
-
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <span className="music-cmd-kbd">esc</span>
-                <span>close</span>
-              </span>
-            </div>
-
-            {/* Custom Interactive Destination Dropdown Trigger */}
-            <div style={{ position: 'relative' }}>
+              {/* Destination Crate Selector Button in footer bottom-right */}
               <button
                 ref={destButtonRef}
                 type="button"
+                className="search-sidebar-dest-btn"
                 onClick={handleToggleDestDropdown}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  background: destDropdownOpen ? 'rgba(99, 102, 241, 0.22)' : 'rgba(99, 102, 241, 0.1)',
-                  border: destDropdownOpen ? '1px solid #818cf8' : '1px solid rgba(99, 102, 241, 0.3)',
-                  color: '#c7d2fe',
-                  borderRadius: 5,
-                  padding: '3px 8px',
-                  fontSize: 11,
-                  cursor: 'pointer',
-                  fontWeight: 500,
-                  transition: 'all 0.15s ease',
-                }}
-                title="Click to select which crate or folder to import into"
+                title="Click to select destination crate"
               >
-                <Folder size={12} style={{ color: '#818cf8' }} />
-                <span>Destination:</span>
-                <span style={{ color: '#ffffff', fontWeight: 600 }}>{targetNodeName}</span>
+                <Folder size={11} style={{ color: '#a1a1aa', flexShrink: 0 }} />
+                <span className="dest-name">{targetNodeName}</span>
                 <ChevronDown
-                  size={11}
+                  size={10}
                   style={{
                     transform: destDropdownOpen ? 'rotate(180deg)' : 'none',
                     transition: 'transform 0.15s ease',
+                    flexShrink: 0,
                   }}
                 />
               </button>
             </div>
           </div>
-        </ErrorBoundary>
-      </div>
+
+            {/* Left Vertical Edge Resize Handle (matching docked library sidebar) */}
+            <div
+              className={`sidebar-dock-resize-handle handle-left ${isResizingRef.current ? 'is-resizing' : ''}`}
+              onMouseDown={handleSidebarResizeStart}
+              title="Drag horizontally to resize sidebar"
+            />
+          </ErrorBoundary>
+        </div>
+      </aside>
 
       {/* Floating Custom Selection Popup rendered in Portal (Never cut off!) */}
       {destDropdownOpen && typeof document !== 'undefined' && createPortal(
@@ -1663,7 +1902,7 @@ export const HybridSearchModal: React.FC<Props> = ({
               background: '#0d0d12',
             }}
           >
-            <Search size={13} style={{ color: '#818cf8', flexShrink: 0 }} />
+            <Search size={13} style={{ color: '#a1a1aa', flexShrink: 0 }} />
             <input
               ref={destInputRef}
               type="text"
@@ -1744,12 +1983,12 @@ export const HybridSearchModal: React.FC<Props> = ({
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      background: isHighlighted ? '#1f1f2a' : isSelected ? 'rgba(99, 102, 241, 0.15)' : 'transparent',
-                      border: isSelected ? '1px solid rgba(99, 102, 241, 0.3)' : '1px solid transparent',
+                      background: isHighlighted ? '#1f1f2a' : isSelected ? 'rgba(255, 255, 255, 0.08)' : 'transparent',
+                      border: isSelected ? '1px solid rgba(255, 255, 255, 0.15)' : '1px solid transparent',
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
-                      <Folder size={12} style={{ color: isSelected ? '#818cf8' : '#71717a', flexShrink: 0 }} />
+                      <Folder size={12} style={{ color: isSelected ? '#ffffff' : '#71717a', flexShrink: 0 }} />
                       <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
                         <span
                           style={{
@@ -1770,7 +2009,12 @@ export const HybridSearchModal: React.FC<Props> = ({
                       </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0, marginLeft: 6 }}>
-                      {isSelected && <Check size={11} style={{ color: '#818cf8' }} />}
+                      {item.category && (
+                        <span className="search-dest-category-badge">
+                          {item.category}
+                        </span>
+                      )}
+                      {isSelected && <Check size={11} style={{ color: '#ffffff' }} />}
                       <span className="ty" style={{ fontSize: 9 }}>
                         {item.type}
                       </span>

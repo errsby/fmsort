@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import type { Track } from '../types';
 import { fmtDuration } from '../utils';
-import { updateTrack, deleteTrack, enrichTrackIsrc } from '../api';
+import { updateTrack, deleteTrack, enrichTrackIsrc, fixTrackMetadata } from '../api';
 import { CoverArt } from './CoverArt';
-import { Play, Pause } from 'lucide-react';
+import { Sparkles, Share2, Check } from 'lucide-react';
 
 interface Props {
   track: Track | null;
@@ -14,6 +14,8 @@ interface Props {
   isDlinked?: boolean;
   isPlaying?: boolean;
   onPlay?: (track: Track) => void;
+  onShareTrack?: (track: Track) => void;
+  readOnly?: boolean;
 }
 
 export const TrackEditDrawer: React.FC<Props> = ({
@@ -25,11 +27,15 @@ export const TrackEditDrawer: React.FC<Props> = ({
   isDlinked,
   isPlaying,
   onPlay,
+  onShareTrack,
+  readOnly = false,
 }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [formData, setFormData] = useState<Partial<Track>>({});
   const [saving, setSaving] = useState(false);
   const [resolvingIsrc, setResolvingIsrc] = useState(false);
+  const [fixingAll, setFixingAll] = useState(false);
+  const [fixSuccessMsg, setFixSuccessMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -51,6 +57,7 @@ export const TrackEditDrawer: React.FC<Props> = ({
       });
       setIsEditing(false);
       setError(null);
+      setFixSuccessMsg(null);
     }
   }, [track]);
 
@@ -98,17 +105,68 @@ export const TrackEditDrawer: React.FC<Props> = ({
     }
   };
 
+  const handleFixAllMetadata = async () => {
+    setFixingAll(true);
+    setError(null);
+    setFixSuccessMsg(null);
+    try {
+      const res = await fixTrackMetadata(track.id);
+      if (res.success && res.updatedFields.length > 0) {
+        setFixSuccessMsg(`Updated: ${res.updatedFields.join(', ')}`);
+        onTrackUpdated();
+      } else if (res.success) {
+        setFixSuccessMsg('Catalog checked — existing metadata is up to date');
+      } else {
+        setError(res.error || 'No catalog release found for this track');
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to auto-fix track metadata');
+    } finally {
+      setFixingAll(false);
+    }
+  };
+
   return (
     <>
       <div className="ov on" onClick={onClose} />
       <aside className="sheet on" aria-label="Metadata">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span style={{ fontSize: 11, color: 'var(--mu)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            Track Inspector
-          </span>
-          <button onClick={onClose} style={{ padding: '2px 8px' }}>
-            Close
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 11, color: 'var(--mu)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+              Track Inspector
+            </span>
+            {readOnly && (
+              <span
+                style={{
+                  fontSize: 10,
+                  padding: '2px 7px',
+                  borderRadius: 4,
+                  background: 'rgba(239, 68, 68, 0.12)',
+                  color: '#fca5a5',
+                  border: '1px solid rgba(239, 68, 68, 0.25)',
+                  fontWeight: 500,
+                }}
+              >
+                Read-Only System Folder
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {onShareTrack && (
+              <button
+                type="button"
+                onClick={() => onShareTrack(track)}
+                style={{ padding: '2px 8px', display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+                title="Share track to streaming platforms"
+              >
+                <Share2 size={12} />
+                <span>Share</span>
+              </button>
+            )}
+            <button onClick={onClose} style={{ padding: '2px 8px' }}>
+              Close
+            </button>
+          </div>
         </div>
 
         {error && (
@@ -117,7 +175,27 @@ export const TrackEditDrawer: React.FC<Props> = ({
           </div>
         )}
 
-        {!isEditing ? (
+        {fixSuccessMsg && (
+          <div
+            style={{
+              color: '#86efac',
+              background: 'rgba(34, 197, 94, 0.1)',
+              border: '1px solid rgba(34, 197, 94, 0.25)',
+              borderRadius: 6,
+              padding: '6px 10px',
+              margin: '8px 0',
+              fontSize: 11.5,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Check size={13} style={{ color: '#22c55e' }} />
+            <span>{fixSuccessMsg}</span>
+          </div>
+        )}
+
+        {!isEditing || readOnly ? (
           <>
             <div style={{ display: 'flex', gap: 14, alignItems: 'center', margin: '14px 0 16px' }}>
               <CoverArt
@@ -136,29 +214,6 @@ export const TrackEditDrawer: React.FC<Props> = ({
                 <div style={{ color: 'var(--mu)', fontSize: 12, opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {track.al}
                 </div>
-                {isDlinked && (
-                  <button
-                    type="button"
-                    onClick={() => onPlay?.(track)}
-                    style={{
-                      marginTop: 8,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      background: isPlaying ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 255, 255, 0.1)',
-                      color: isPlaying ? '#34d399' : '#f4f4f5',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
-                      padding: '4px 10px',
-                      borderRadius: 6,
-                      fontSize: 12,
-                      fontWeight: 500,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {isPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
-                    <span>{isPlaying ? 'Pause Deezer' : 'Play on Deezer'}</span>
-                  </button>
-                )}
               </div>
             </div>
 
@@ -206,7 +261,7 @@ export const TrackEditDrawer: React.FC<Props> = ({
               <dt>ISRC</dt>
               <dd className="mono" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <span>{track.isrc || '—'}</span>
-                {(!track.isrc || track.isrc === '—') && (
+                {(!track.isrc || track.isrc === '—') && !readOnly && (
                   <button
                     type="button"
                     onClick={handleResolveIsrc}
@@ -237,13 +292,50 @@ export const TrackEditDrawer: React.FC<Props> = ({
               <dd className="mono">{track.key || '—'}</dd>
             </dl>
 
-            <div style={{ marginTop: 'auto', paddingTop: 20, display: 'flex', gap: 8 }}>
-              <button className="p" onClick={() => setIsEditing(true)}>
-                Edit Metadata
-              </button>
-              <button className="danger" onClick={handleDelete}>
-                Delete Track
-              </button>
+            <div style={{ marginTop: 'auto', paddingTop: 20, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="p"
+                  onClick={handleFixAllMetadata}
+                  disabled={fixingAll}
+                  style={{
+                    background: 'linear-gradient(135deg, #1e3a5f 0%, #1e293b 100%)',
+                    border: '1px solid #38bdf8',
+                    color: '#e0f2fe',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                  title="Search catalogs to fill missing year, album, ISRC, BPM, barcode and cover art"
+                >
+                  <Sparkles size={14} style={{ color: '#38bdf8' }} />
+                  <span>{fixingAll ? 'Fixing All Metadata...' : 'Fix All Metadata'}</span>
+                </button>
+              )}
+
+              {!readOnly && (
+                <button className="p" onClick={() => setIsEditing(true)}>
+                  Edit Metadata
+                </button>
+              )}
+
+              {onShareTrack && (
+                <button
+                  type="button"
+                  onClick={() => onShareTrack(track)}
+                  style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                >
+                  <Share2 size={13} />
+                  <span>Share</span>
+                </button>
+              )}
+
+              {!readOnly && (
+                <button className="danger" onClick={handleDelete}>
+                  Delete Track
+                </button>
+              )}
             </div>
           </>
         ) : (

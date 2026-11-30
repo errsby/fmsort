@@ -24,11 +24,13 @@ export interface LibraryNode {
   name: string;
   sort_order: number;
   cover_url?: string;
+  category?: string;
   children: LibraryNode[];
   tracks: Track[];
 }
 
 export type ColumnKey =
+  | 'track_no'
   | 'title'
   | 'artist'
   | 'album'
@@ -141,7 +143,7 @@ export interface UnifiedTrackSummary {
   cover: string;
   preview: string;
   isrc?: string;
-  source?: 'deezer' | 'discogs';
+  source?: 'deezer' | 'discogs' | 'musicbrainz';
 }
 
 export interface HybridSearchResponse {
@@ -189,3 +191,23 @@ export interface DeezerSession {
   linkedAt?: string;
 }
 
+/**
+ * Legacy id of the old "System" root folder. It no longer exists: system items are
+ * rendered in a fixed strip above the category list (Discord-style). Kept only so
+ * stale references (old DBs, backups) can be filtered out / cleaned up.
+ */
+export const SYSTEM_FOLDER_ID = 'system';
+export const SYSTEM_FOLDER_NAME = 'System';
+
+export const SYSTEM_RECENTLY_PLAYED_ID = 'system_deezer_recently_played';
+export const SYSTEM_RECENTLY_PLAYED_NAME = 'Recently Played';
+
+/**
+ * Ordered list of system items shown in the fixed strip at the top of the Library
+ * Drawer, above categories. Add new system items (smart crates, etc.) here.
+ */
+export const SYSTEM_ITEM_IDS: readonly string[] = [SYSTEM_RECENTLY_PLAYED_ID];
+
+export function isSystemNode(id?: string | null): boolean {
+  return !!id && (id === SYSTEM_FOLDER_ID || SYSTEM_ITEM_IDS.includes(id));
+}

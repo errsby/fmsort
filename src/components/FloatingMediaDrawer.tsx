@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Play,
   Pause,
@@ -6,16 +6,17 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
-  X,
-  Radio,
   Loader2,
 } from 'lucide-react';
 import { playerService, type PlayerState } from '../services/playerService';
 import { CoverArt } from './CoverArt';
-import type { DeezerSession } from '../types';
+import type { DeezerSession, Track } from '../types';
 
 interface Props {
   deezerSession?: DeezerSession | null;
+  onJumpToAlbum?: (track: Track) => void;
+  onNavigateToArtist?: (artist: string) => void;
+  onActiveChange?: (active: boolean, width: number) => void;
 }
 
 function formatTime(seconds: number): string {
@@ -25,29 +26,66 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
 
-export const FloatingMediaDrawer: React.FC<Props> = ({ deezerSession }) => {
+export const FloatingMediaDrawer: React.FC<Props> = ({
+  deezerSession,
+  onJumpToAlbum,
+  onNavigateToArtist,
+  onActiveChange,
+}) => {
   const [playerState, setPlayerState] = useState<PlayerState>(playerService.getState());
-  const [isHovered, setIsHovered] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValue, setScrubValue] = useState(0);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const lastTrackRef = useRef(playerState.currentTrack);
 
   useEffect(() => {
     const unsub = playerService.subscribe(s => {
       setPlayerState(s);
+      if (s.currentTrack) {
+        lastTrackRef.current = s.currentTrack;
+      } else if (!s.isPlaying && s.currentTime === 0) {
+        lastTrackRef.current = null;
+      }
     });
     return unsub;
   }, []);
 
-  // Show floating drawer when music is actively playing, loading, or paused during active session
-  const isActivelyActive = Boolean(playerState.currentTrack && (playerState.isPlaying || playerState.isLoading || playerState.currentTime > 0));
-  if (!isActivelyActive) return null;
+  // Active status: drawer expands when music is playing, loading, paused, or errored
+  const isActivelyActive = Boolean(
+    (playerState.currentTrack || lastTrackRef.current) &&
+    (playerState.isPlaying || playerState.isLoading || playerState.currentTime > 0 || playerState.error)
+  );
 
-  const track = playerState.currentTrack;
-  if (!track) return null;
+  // Notify parent of active state and drawer content dimensions for synchronized UI scaling
+  useEffect(() => {
+    if (!drawerRef.current) return;
+    const contentEl = drawerRef.current.querySelector<HTMLElement>('.floating-media-drawer-content');
+    if (!contentEl) return;
 
+    const measureAndReport = () => {
+      if (isActivelyActive) {
+        const rect = contentEl.getBoundingClientRect();
+        const width = rect.width;
+        onActiveChange?.(true, width);
+      } else {
+        onActiveChange?.(false, 0);
+      }
+    };
+
+    measureAndReport();
+
+    const ro = new ResizeObserver(() => {
+      measureAndReport();
+    });
+    ro.observe(contentEl);
+
+    return () => ro.disconnect();
+  }, [isActivelyActive, onActiveChange]);
+
+  const track = playerState.currentTrack || lastTrackRef.current;
   const currentDisplayTime = isScrubbing ? scrubValue : playerState.currentTime;
   const progressPercent = playerState.duration > 0
-    ? (currentDisplayTime / playerState.duration) * 100
+    ? Math.min(100, Math.max(0, (currentDisplayTime / playerState.duration) * 100))
     : 0;
 
   const handleSeekChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -60,277 +98,197 @@ export const FloatingMediaDrawer: React.FC<Props> = ({ deezerSession }) => {
     setIsScrubbing(false);
   };
 
-  const tier = deezerSession?.user?.subscriptionType || 'HiFi';
+  const tier =
+    deezerSession?.isLinked && !playerState.isPreviewOnly
+      ? (deezerSession?.user?.subscriptionType || 'HiFi')
+      : 'Preview';
+  const volumePercent = Math.round((playerState.isMuted ? 0 : playerState.volume) * 100);
 
   return (
     <div
-      className="floating-media-drawer"
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
-      style={{
-        position: 'fixed',
-        bottom: 24,
-        left: '50%',
-        transform: 'translateX(-50%)',
-        zIndex: 9999,
-        background: 'rgba(18, 18, 22, 0.94)',
-        backdropFilter: 'blur(20px) saturate(180%)',
-        WebkitBackdropFilter: 'blur(20px) saturate(180%)',
-        border: '1px solid rgba(255, 255, 255, 0.12)',
-        borderRadius: 14,
-        boxShadow: '0 20px 48px -8px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.05)',
-        padding: '10px 16px',
-        display: 'flex',
-        alignItems: 'center',
-        gap: 16,
-        maxWidth: 720,
-        width: 'calc(100vw - 48px)',
-        animation: 'slideUpDrawer 0.24s cubic-bezier(0.16, 1, 0.3, 1)',
-      }}
+      ref={drawerRef}
+      className={`floating-media-drawer-dock ${isActivelyActive ? 'is-active' : 'is-inactive'}`}
+      role="region"
+      aria-label="Media Player"
     >
-      <style>{`
-        @keyframes slideUpDrawer {
-          from {
-            opacity: 0;
-            transform: translate(-50%, 20px);
-          }
-          to {
-            opacity: 1;
-            transform: translate(-50%, 0);
-          }
-        }
-        .mc-btn {
-          background: transparent;
-          border: none;
-          color: #d4d4d8;
-          cursor: pointer;
-          padding: 6px;
-          border-radius: 6px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          transition: all 0.15s ease;
-        }
-        .mc-btn:hover {
-          color: #ffffff;
-          background: rgba(255, 255, 255, 0.08);
-        }
-        .mc-scrubber {
-          -webkit-appearance: none;
-          appearance: none;
-          width: 100%;
-          height: 4px;
-          border-radius: 2px;
-          background: rgba(255, 255, 255, 0.18);
-          outline: none;
-          cursor: pointer;
-          transition: height 0.15s ease;
-        }
-        .mc-scrubber:hover {
-          height: 6px;
-        }
-        .mc-scrubber::-webkit-slider-thumb {
-          -webkit-appearance: none;
-          appearance: none;
-          width: 12px;
-          height: 12px;
-          border-radius: 50%;
-          background: #ffffff;
-          cursor: pointer;
-          box-shadow: 0 0 4px rgba(0,0,0,0.5);
-          transition: transform 0.1s ease;
-        }
-        .mc-scrubber::-webkit-slider-thumb:hover {
-          transform: scale(1.2);
-        }
-      `}</style>
-
-      {/* Left: Track Information */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 180, maxWidth: 240 }}>
-        <div style={{ position: 'relative', width: 42, height: 42, flexShrink: 0 }}>
-          <CoverArt
-            src={track.cover_url}
-            alt={track.t}
-            size={42}
-            type="album"
-            seed={track.al || track.t}
-            rounded={6}
-          />
-          {playerState.isPlaying && (
-            <div
-              style={{
-                position: 'absolute',
-                bottom: 2,
-                right: 2,
-                width: 8,
-                height: 8,
-                borderRadius: '50%',
-                background: '#10b981',
-                boxShadow: '0 0 6px #10b981',
-              }}
-            />
-          )}
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
-          <span
-            style={{
-              fontSize: 13,
-              fontWeight: 600,
-              color: '#f4f4f5',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
+      <div className="floating-media-drawer-content">
+        {/* Left: Cover Art & Track Metadata */}
+        <div className="fmd-left">
+          <div
+            className="fmd-art-wrap is-clickable"
+            onClick={() => track && onJumpToAlbum?.(track)}
+            title={track ? `Jump to album "${track.al || track.t}"` : undefined}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (track) onJumpToAlbum?.(track);
+              }
             }}
-            title={track.t}
           >
-            {track.t}
-          </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <CoverArt
+              src={track?.cover_url}
+              alt={track?.t || 'Track'}
+              size={28}
+              type="album"
+              seed={track?.al || track?.t || ''}
+              rounded={5}
+            />
+            {playerState.isPlaying && <div className="fmd-live-dot" />}
+          </div>
+          <div className="fmd-meta">
             <span
-              style={{
-                fontSize: 11,
-                color: '#a1a1aa',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
+              className="fmd-title is-clickable"
+              title={track ? `Jump to album "${track.al || track.t}"` : ''}
+              onClick={() => track && onJumpToAlbum?.(track)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  if (track) onJumpToAlbum?.(track);
+                }
               }}
-              title={track.a}
             >
-              {track.a}
+              {track?.t || 'Unknown Title'}
             </span>
-            <span
-              style={{
-                fontSize: 9,
-                fontWeight: 700,
-                textTransform: 'uppercase',
-                padding: '1px 5px',
-                borderRadius: 4,
-                background: 'rgba(16, 185, 129, 0.16)',
-                color: '#34d399',
-                border: '1px solid rgba(16, 185, 129, 0.28)',
-                letterSpacing: 0.5,
-                flexShrink: 0,
-              }}
+            <div className="fmd-sub">
+              <span
+                className="fmd-artist"
+                title={track?.a ? `Go to ${track.a}` : ''}
+                style={{ cursor: track?.a ? 'pointer' : 'default' }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (track?.a) onNavigateToArtist?.(track.a);
+                }}
+              >
+                {track?.a || 'Unknown Artist'}
+              </span>
+              {playerState.error ? (
+                <span className="fmd-error-badge" title={playerState.error}>
+                  Error
+                </span>
+              ) : (
+                <span className="fmd-tier-badge">
+                  {tier}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Center: Controls & Scrubber (Pixel-Perfect Alignment) */}
+        <div className="fmd-center">
+          <div className="fmd-btn-row">
+            <button
+              type="button"
+              className="fmd-btn"
+              onClick={() => playerService.prev()}
+              title="Previous track"
             >
-              {tier}
+              <SkipBack size={13} />
+            </button>
+
+            <button
+              type="button"
+              className="fmd-btn fmd-play-btn"
+              onClick={() => playerService.togglePlayPause()}
+              title={playerState.isPlaying ? 'Pause' : 'Play'}
+            >
+              {playerState.isLoading ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : playerState.isPlaying ? (
+                <Pause size={13} fill="currentColor" />
+              ) : (
+                <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+              )}
+            </button>
+
+            <button
+              type="button"
+              className="fmd-btn"
+              onClick={() => playerService.next()}
+              title="Next track"
+            >
+              <SkipForward size={13} />
+            </button>
+          </div>
+
+          {/* Scrubber with Centered Overlay Dot */}
+          <div className="fmd-scrubber-group">
+            <span className="fmd-time">
+              {formatTime(currentDisplayTime)}
+            </span>
+
+            {/* Pixel-perfect track container */}
+            <div className="mc-scrubber-track-container">
+              {/* Rail */}
+              <div className="mc-scrubber-rail" />
+              {/* Neutral Track Fill */}
+              <div
+                className="mc-scrubber-fill"
+                style={{ width: `${progressPercent}%` }}
+              />
+              {/* Centerline-Aligned White Dot */}
+              <div
+                className="mc-scrubber-thumb"
+                style={{ left: `${progressPercent}%` }}
+              />
+              {/* Invisible native range input on top */}
+              <input
+                type="range"
+                className="mc-scrubber-range-input"
+                min={0}
+                max={playerState.duration || 100}
+                step={0.5}
+                value={currentDisplayTime}
+                onMouseDown={() => {
+                  setIsScrubbing(true);
+                  setScrubValue(playerState.currentTime);
+                }}
+                onChange={handleSeekChange}
+                onMouseUp={handleSeekCommit}
+                onTouchEnd={handleSeekCommit}
+                title={`Seek: ${formatTime(currentDisplayTime)} / ${formatTime(playerState.duration)}`}
+              />
+            </div>
+
+            <span className="fmd-time">
+              {formatTime(playerState.duration)}
             </span>
           </div>
         </div>
-      </div>
 
-      {/* Center: Controls & Scrubber Bar */}
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1, gap: 4 }}>
-        {/* Buttons */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        {/* Right: Volume & Dismiss Button */}
+        <div className="fmd-right">
           <button
             type="button"
-            className="mc-btn"
-            onClick={() => playerService.prev()}
-            title="Previous track"
+            className="fmd-btn"
+            onClick={() => playerService.toggleMute()}
+            title={playerState.isMuted ? 'Unmute' : 'Mute'}
           >
-            <SkipBack size={15} />
+            {playerState.isMuted ? <VolumeX size={13} /> : <Volume2 size={13} />}
           </button>
 
-          <button
-            type="button"
-            className="mc-btn"
-            onClick={() => playerService.togglePlayPause()}
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: '50%',
-              background: '#f4f4f5',
-              color: '#18181b',
-              padding: 0,
-            }}
-            title={playerState.isPlaying ? 'Pause' : 'Play'}
-          >
-            {playerState.isLoading ? (
-              <Loader2 size={16} className="animate-spin" />
-            ) : playerState.isPlaying ? (
-              <Pause size={16} fill="currentColor" />
-            ) : (
-              <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="mc-btn"
-            onClick={() => playerService.next()}
-            title="Next track"
-          >
-            <SkipForward size={15} />
-          </button>
-        </div>
-
-        {/* Progress Scrubber */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
-          <span style={{ fontSize: 10, color: '#71717a', minWidth: 28, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-            {formatTime(currentDisplayTime)}
-          </span>
-
-          <div style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center' }}>
+          {/* Neutral Volume Track */}
+          <div className="mc-vol-track-container" title={`Volume: ${volumePercent}%`}>
+            <div className="mc-vol-rail" />
+            <div
+              className="mc-vol-fill"
+              style={{ width: `${volumePercent}%` }}
+            />
             <input
               type="range"
-              className="mc-scrubber"
+              className="mc-vol-range-input"
               min={0}
-              max={playerState.duration || 100}
-              step={0.5}
-              value={currentDisplayTime}
-              onMouseDown={() => {
-                setIsScrubbing(true);
-                setScrubValue(playerState.currentTime);
-              }}
-              onChange={handleSeekChange}
-              onMouseUp={handleSeekCommit}
-              onTouchEnd={handleSeekCommit}
-              style={{
-                background: `linear-gradient(to right, #34d399 0%, #34d399 ${progressPercent}%, rgba(255,255,255,0.18) ${progressPercent}%, rgba(255,255,255,0.18) 100%)`,
-              }}
+              max={1}
+              step={0.05}
+              value={playerState.isMuted ? 0 : playerState.volume}
+              onChange={e => playerService.setVolume(parseFloat(e.target.value))}
             />
           </div>
-
-          <span style={{ fontSize: 10, color: '#71717a', minWidth: 28, textAlign: 'left', fontVariantNumeric: 'tabular-nums' }}>
-            {formatTime(playerState.duration)}
-          </span>
         </div>
-      </div>
-
-      {/* Right: Volume & Dismiss Button */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 100, justifyContent: 'flex-end' }}>
-        <button
-          type="button"
-          className="mc-btn"
-          onClick={() => playerService.toggleMute()}
-          title={playerState.isMuted ? 'Unmute' : 'Mute'}
-        >
-          {playerState.isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-        </button>
-
-        <input
-          type="range"
-          min={0}
-          max={1}
-          step={0.05}
-          value={playerState.isMuted ? 0 : playerState.volume}
-          onChange={e => playerService.setVolume(parseFloat(e.target.value))}
-          style={{ width: 60, height: 4, cursor: 'pointer', accentColor: '#34d399' }}
-          title={`Volume: ${Math.round((playerState.isMuted ? 0 : playerState.volume) * 100)}%`}
-        />
-
-        <div style={{ width: 1, height: 16, background: 'rgba(255,255,255,0.12)', margin: '0 4px' }} />
-
-        {/* Close/Stop button to dismiss the drawer completely */}
-        <button
-          type="button"
-          className="mc-btn"
-          onClick={() => playerService.stop()}
-          style={{ color: '#a1a1aa' }}
-          title="Stop playback & dismiss player"
-        >
-          <X size={15} />
-        </button>
       </div>
     </div>
   );

@@ -38,6 +38,7 @@ export interface NodeRecord {
   name: string;
   sort_order: number;
   cover_url?: string;
+  category?: string;
   children?: NodeRecord[];
   tracks?: TrackRecord[];
   created_at?: string;
@@ -95,10 +96,10 @@ function seedDefaultData() {
 
 export function getFullTree(): NodeRecord[] {
   const rawNodes = db.query(`
-    SELECT id, parent_id, type, name, sort_order, cover_url
+    SELECT id, parent_id, type, name, sort_order, cover_url, category
     FROM nodes
     ORDER BY sort_order ASC, name ASC
-  `).all() as { id: string; parent_id: string | null; type: string; name: string; sort_order: number; cover_url?: string }[];
+  `).all() as { id: string; parent_id: string | null; type: string; name: string; sort_order: number; cover_url?: string; category?: string }[];
 
   const rawTracks = db.query(`
     SELECT id, node_id, title as t, artist as a, album as al, year as y,
@@ -138,15 +139,16 @@ export function getFullTree(): NodeRecord[] {
   return rootNodes;
 }
 
-export function createNode(data: { id?: string; parent_id: string | null; type: string; name: string; sort_order?: number; cover_url?: string }): NodeRecord {
+export function createNode(data: { id?: string; parent_id: string | null; type: string; name: string; sort_order?: number; cover_url?: string; category?: string }): NodeRecord {
   const id = data.id || 'n_' + Math.random().toString(36).substring(2, 9);
   const sort_order = data.sort_order ?? 0;
   const cover_url = data.cover_url || '';
+  const category = data.category || null;
   
   db.prepare(`
-    INSERT INTO nodes (id, parent_id, type, name, sort_order, cover_url)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(id, data.parent_id, data.type, data.name, sort_order, cover_url);
+    INSERT INTO nodes (id, parent_id, type, name, sort_order, cover_url, category)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, data.parent_id, data.type, data.name, sort_order, cover_url, category);
 
   return {
     id,
@@ -155,12 +157,13 @@ export function createNode(data: { id?: string; parent_id: string | null; type: 
     name: data.name,
     sort_order,
     cover_url,
+    category: data.category,
     children: [],
     tracks: [],
   };
 }
 
-export function updateNode(id: string, updates: Partial<{ name: string; type: string; parent_id: string | null; sort_order: number; cover_url: string }>) {
+export function updateNode(id: string, updates: Partial<{ name: string; type: string; parent_id: string | null; sort_order: number; cover_url: string; category: string | null }>) {
   const fields: string[] = [];
   const values: any[] = [];
 
@@ -183,6 +186,10 @@ export function updateNode(id: string, updates: Partial<{ name: string; type: st
   if (updates.cover_url !== undefined) {
     fields.push('cover_url = ?');
     values.push(updates.cover_url);
+  }
+  if (updates.category !== undefined) {
+    fields.push('category = ?');
+    values.push(updates.category);
   }
 
   if (fields.length === 0) return;
@@ -313,6 +320,26 @@ export function getAllTracks(): TrackRecord[] {
     FROM tracks
     ORDER BY id ASC
   `).all() as TrackRecord[];
+}
+
+export function getNodeById(id: string): NodeRecord | null {
+  const row = db.prepare(`
+    SELECT id, parent_id, type, name, sort_order, cover_url
+    FROM nodes
+    WHERE id = ?
+  `).get(id) as NodeRecord | undefined;
+  return row || null;
+}
+
+export function getTracksByNodeId(nodeId: string): TrackRecord[] {
+  return db.prepare(`
+    SELECT id, node_id, title as t, artist as a, album as al, year as y,
+           format as f, catalog_no as c, barcode as bc, mbid as mb, isrc,
+           length as len, bpm, key, sort_order, cover_url
+    FROM tracks
+    WHERE node_id = ?
+    ORDER BY sort_order ASC, id ASC
+  `).all(nodeId) as TrackRecord[];
 }
 
 export function getTrackById(id: number): TrackRecord | null {
